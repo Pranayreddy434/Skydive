@@ -2,7 +2,8 @@ import { CommonModule } from '@angular/common';
 import { Component, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
-import { ExecutorType, ProviderType } from '../models';
+import { ExecutorType, ProviderType, VoiceLanguage } from '../models';
+import { VoiceDeskApiService } from '../services/voicedesk-api.service';
 import { VoiceDeskStore } from '../services/voicedesk-store.service';
 
 @Component({
@@ -97,6 +98,89 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
             max="3600"
           />
         </label>
+
+        <label class="field">
+          <span>Voice Language</span>
+          <select name="voiceLanguage" [(ngModel)]="voiceLanguage">
+            <option value="en-US">English (US)</option>
+            <option value="en-IN">English (India)</option>
+            <option value="te-IN">Telugu (తెలుగు)</option>
+            <option value="hi-IN">Hindi (हिन्दी)</option>
+          </select>
+          <span class="hint">Spoken "stop" / "ఆపు" / "रुको" always works.</span>
+        </label>
+
+        <label class="field">
+          <span>Wake Word Phrase</span>
+          <input
+            type="text"
+            name="wakeWord"
+            [(ngModel)]="wakeWord"
+            placeholder="hey desk"
+          />
+          <label class="check-row">
+            <input type="checkbox" name="wakeWordEnabled" [(ngModel)]="wakeWordEnabled" />
+            <span>Require wake word before commands</span>
+          </label>
+        </label>
+
+        <label class="field">
+          <span>Input Mode</span>
+          <label class="check-row">
+            <input type="checkbox" name="pushToTalk" [(ngModel)]="pushToTalk" />
+            <span>Enable Push-to-Talk (hold Space or PTT button)</span>
+          </label>
+        </label>
+
+        <label class="field">
+          <span>Privacy Mode</span>
+          <label class="check-row">
+            <input type="checkbox" name="privacyMaskPasswords" [(ngModel)]="privacyMaskPasswords" />
+            <span>Mask password fields before screenshots leave PC</span>
+          </label>
+        </label>
+
+        <label class="field full">
+          <span>Local-Only Apps (never sent to cloud models)</span>
+          <input
+            type="text"
+            name="localOnlyApps"
+            [(ngModel)]="localOnlyApps"
+            placeholder="e.g. notepad,keepass,outlook"
+          />
+          <span class="hint">Comma-separated window title substrings routed exclusively to <code>local_hf</code>.</span>
+        </label>
+
+        <div class="field full wireless-box">
+          <span>Android Wireless Debugging (ADB Pair &amp; Connect)</span>
+          <div class="wireless-row">
+            <input
+              type="text"
+              name="adbPairHost"
+              [(ngModel)]="adbPairHost"
+              placeholder="Pairing host:port (e.g. 192.168.1.42:37123)"
+            />
+            <input
+              type="text"
+              name="adbPairCode"
+              [(ngModel)]="adbPairCode"
+              placeholder="6-digit code"
+            />
+            <button type="button" class="btn" (click)="pairAndroid()" [disabled]="pairing()">Pair</button>
+          </div>
+          <div class="wireless-row">
+            <input
+              type="text"
+              name="adbConnectHost"
+              [(ngModel)]="adbConnectHost"
+              placeholder="Connect host:port (e.g. 192.168.1.42:5555)"
+            />
+            <button type="button" class="btn" (click)="connectAndroid()" [disabled]="pairing()">Connect</button>
+          </div>
+          @if (adbMessage()) {
+            <span class="hint">{{ adbMessage() }}</span>
+          }
+        </div>
 
         <div class="field full">
           <span>Blocked Apps / Window Titles (from .env)</span>
@@ -207,6 +291,34 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
       font-size: 0.88rem;
     }
 
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 400;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+
+    .wireless-box {
+      padding: 0.85rem;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .wireless-row {
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      margin-top: 0.4rem;
+    }
+
+    .wireless-row input {
+      flex: 1;
+      min-width: 170px;
+    }
+
     @media (max-width: 680px) {
       .form-grid {
         grid-template-columns: 1fr;
@@ -216,6 +328,7 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
 })
 export class SettingsPageComponent {
   readonly store = inject(VoiceDeskStore);
+  private readonly api = inject(VoiceDeskApiService);
 
   executor: ExecutorType = 'windows';
   llmProvider: ProviderType = 'openrouter';
@@ -224,8 +337,20 @@ export class SettingsPageComponent {
   maxSteps = 25;
   maxDurationSeconds = 300;
   screenshotMaxWidth = 1280;
+  voiceLanguage: VoiceLanguage = 'en-US';
+  wakeWordEnabled = false;
+  wakeWord = 'hey desk';
+  pushToTalk = false;
+  privacyMaskPasswords = true;
+  localOnlyApps = '';
+
+  adbPairHost = '';
+  adbPairCode = '';
+  adbConnectHost = '';
 
   readonly saving = signal(false);
+  readonly pairing = signal(false);
+  readonly adbMessage = signal('');
   readonly savedMessage = signal('');
   readonly errorMessage = signal('');
 
@@ -243,7 +368,47 @@ export class SettingsPageComponent {
       this.maxSteps = s.max_steps;
       this.maxDurationSeconds = s.max_duration_seconds;
       this.screenshotMaxWidth = s.screenshot_max_width;
+      this.voiceLanguage = s.voice_language ?? 'en-US';
+      this.wakeWordEnabled = Boolean(s.wake_word_enabled);
+      this.wakeWord = s.wake_word ?? 'hey desk';
+      this.pushToTalk = Boolean(s.push_to_talk);
+      this.privacyMaskPasswords = s.privacy_mask_passwords !== false;
+      this.localOnlyApps = s.local_only_apps ?? '';
     });
+  }
+
+  async pairAndroid(): Promise<void> {
+    if (!this.adbPairHost.trim() || !this.adbPairCode.trim()) {
+      this.adbMessage.set('Enter both host:port and the 6-digit pairing code.');
+      return;
+    }
+    this.pairing.set(true);
+    this.adbMessage.set('');
+    try {
+      const res = await this.api.pairAndroid(this.adbPairHost.trim(), this.adbPairCode.trim());
+      this.adbMessage.set(res.message);
+    } catch (err: any) {
+      this.adbMessage.set(err?.error?.detail ?? String(err));
+    } finally {
+      this.pairing.set(false);
+    }
+  }
+
+  async connectAndroid(): Promise<void> {
+    if (!this.adbConnectHost.trim()) {
+      this.adbMessage.set('Enter the device connect host:port (e.g. 192.168.1.42:5555).');
+      return;
+    }
+    this.pairing.set(true);
+    this.adbMessage.set('');
+    try {
+      const res = await this.api.connectAndroid(this.adbConnectHost.trim());
+      this.adbMessage.set(res.message);
+    } catch (err: any) {
+      this.adbMessage.set(err?.error?.detail ?? String(err));
+    } finally {
+      this.pairing.set(false);
+    }
   }
 
   async save(): Promise<void> {
@@ -259,6 +424,12 @@ export class SettingsPageComponent {
         max_steps: Number(this.maxSteps),
         max_duration_seconds: Number(this.maxDurationSeconds),
         screenshot_max_width: Number(this.screenshotMaxWidth),
+        voice_language: this.voiceLanguage,
+        wake_word_enabled: this.wakeWordEnabled,
+        wake_word: this.wakeWord.trim() || 'hey desk',
+        push_to_talk: this.pushToTalk,
+        privacy_mask_passwords: this.privacyMaskPasswords,
+        local_only_apps: this.localOnlyApps.trim(),
       });
       this.savedMessage.set('Settings saved.');
     } catch (err: any) {

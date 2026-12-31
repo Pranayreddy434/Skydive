@@ -1,5 +1,5 @@
 import { computed, inject, Injectable, signal } from '@angular/core';
-import { PendingConfirmation, RuntimeSettings, StepRecord, TaskState, TokenUsage, WsEvent } from '../models';
+import { PendingConfirmation, Routine, RuntimeSettings, StepRecord, TaskState, TokenUsage, WsEvent } from '../models';
 import { VoiceDeskApiService } from './voicedesk-api.service';
 import { VoiceDeskWsService } from './voicedesk-ws.service';
 
@@ -24,6 +24,8 @@ export class VoiceDeskStore {
   readonly pendingConfirmation = signal<PendingConfirmation | null>(null);
   readonly latestThumbnail = signal<string>('');
   readonly uiMessage = signal<string>('');
+  readonly history = signal<TaskState[]>([]);
+  readonly routines = signal<Routine[]>([]);
 
   readonly isRunning = computed(() => {
     const s = this.taskStatus();
@@ -81,11 +83,99 @@ export class VoiceDeskStore {
   }
 
   async saveSettings(
-    patch: Partial<Pick<RuntimeSettings, 'executor' | 'llm_provider' | 'llm_model' | 'openrouter_model' | 'local_model_id' | 'max_steps' | 'max_duration_seconds' | 'screenshot_max_width'>>
+    patch: Partial<
+      Pick<
+        RuntimeSettings,
+        | 'executor'
+        | 'llm_provider'
+        | 'llm_model'
+        | 'openrouter_model'
+        | 'local_model_id'
+        | 'max_steps'
+        | 'max_duration_seconds'
+        | 'screenshot_max_width'
+        | 'voice_language'
+        | 'wake_word_enabled'
+        | 'wake_word'
+        | 'push_to_talk'
+        | 'privacy_mask_passwords'
+        | 'local_only_apps'
+      >
+    >
   ): Promise<RuntimeSettings> {
     const updated = await this.api.updateSettings(patch);
     this.settings.set(updated);
     return updated;
+  }
+
+  async loadHistory(): Promise<void> {
+    try {
+      const items = await this.api.listTasks();
+      this.history.set(items);
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async loadRoutines(): Promise<void> {
+    try {
+      const items = await this.api.listRoutines();
+      this.routines.set(items);
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async saveRoutine(name: string, taskId: string): Promise<Routine> {
+    const r = await this.api.saveRoutine(name, taskId);
+    await this.loadRoutines();
+    return r;
+  }
+
+  async deleteRoutine(name: string): Promise<void> {
+    await this.api.deleteRoutine(name);
+    await this.loadRoutines();
+  }
+
+  async runRoutine(name: string): Promise<void> {
+    this.uiMessage.set('');
+    this.taskError.set('');
+    this.taskSummary.set('');
+    this.pendingConfirmation.set(null);
+    this.stepThumbnails.clear();
+    this.steps.set([]);
+    this.latestThumbnail.set('');
+    this.taskStatus.set('queued');
+    try {
+      const state = await this.api.runRoutine(name);
+      this.applyTaskSnapshot(state);
+    } catch (err: any) {
+      this.taskStatus.set('failed');
+      this.taskError.set(err?.error?.detail ?? String(err));
+    }
+  }
+
+  async replayTask(taskId: string): Promise<void> {
+    this.uiMessage.set('');
+    this.taskError.set('');
+    this.taskSummary.set('');
+    this.pendingConfirmation.set(null);
+    this.stepThumbnails.clear();
+    this.steps.set([]);
+    this.latestThumbnail.set('');
+    this.taskStatus.set('queued');
+    try {
+      const state = await this.api.replayTask(taskId);
+      this.applyTaskSnapshot(state);
+    } catch (err: any) {
+      this.taskStatus.set('failed');
+      this.taskError.set(err?.error?.detail ?? String(err));
+    }
+  }
+
+  async undoStep(taskId: string, step: number): Promise<string> {
+    const res = await this.api.undoStep(taskId, step);
+    return res.label || 'Undone';
   }
 
   async startTask(text: string): Promise<void> {
@@ -186,6 +276,8 @@ export class VoiceDeskStore {
           thumbnail: thumb,
           input_tokens: 0,
           output_tokens: 0,
+          duration_ms: event.duration_ms,
+          undo: event.undo,
         };
         this.steps.update((prev) => {
           const filtered = prev.filter((s) => s.step !== stepNum);
@@ -221,6 +313,7 @@ export class VoiceDeskStore {
           this.tokenUsage.set(event.token_usage);
         }
         this.uiMessage.set('');
+        void this.loadHistory();
         break;
       default:
         break;

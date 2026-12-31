@@ -73,7 +73,7 @@ def build_openrouter_messages(
             f"-> {item.result_text}"
         )
     lines.append("")
-    lines.append("Decide the next single action using the latest screenshot below.")
+    lines.append("Decide the next action (or a short safe batch of actions) using the latest screenshot below.")
 
     content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
     for item in history:
@@ -81,7 +81,7 @@ def build_openrouter_messages(
             content.append(
                 {
                     "type": "text",
-                    "text": f"[Historical screenshot after step {item.step}]",
+                    "text": f"[Historical screenshot before step {item.step}]",
                 }
             )
             content.append(
@@ -193,26 +193,33 @@ class OpenRouterProvider(LLMProvider):
         if not tool_calls:
             return AgentTurn(tool_call=None, text=text, usage=usage)
 
-        tc = tool_calls[0]
-        raw_args = getattr(tc.function, "arguments", "{}") or "{}"
-        try:
-            parsed_args = json.loads(raw_args)
-            if not isinstance(parsed_args, dict):
-                raise ValueError("Arguments must be a JSON object")
-        except Exception as exc:
-            return AgentTurn(
-                tool_call=None,
-                text=text,
-                usage=usage,
-                raw_error=f"Invalid tool JSON arguments ({raw_args!r}): {exc}",
+        parsed_calls: list[ToolCall] = []
+        for tc in tool_calls[:5]:  # Cap batch size to keep actions safe & predictable
+            raw_args = getattr(tc.function, "arguments", "{}") or "{}"
+            try:
+                parsed_args = json.loads(raw_args)
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("Arguments must be a JSON object")
+            except Exception as exc:
+                if not parsed_calls:
+                    return AgentTurn(
+                        tool_call=None,
+                        text=text,
+                        usage=usage,
+                        raw_error=f"Invalid tool JSON arguments ({raw_args!r}): {exc}",
+                    )
+                break
+            parsed_calls.append(
+                ToolCall(
+                    name=str(tc.function.name),
+                    arguments=parsed_args,
+                    call_id=str(getattr(tc, "id", "")),
+                )
             )
 
         return AgentTurn(
-            tool_call=ToolCall(
-                name=str(tc.function.name),
-                arguments=parsed_args,
-                call_id=str(getattr(tc, "id", "")),
-            ),
+            tool_call=parsed_calls[0],
+            tool_calls=tuple(parsed_calls),
             text=text,
             usage=usage,
         )

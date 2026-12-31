@@ -16,9 +16,21 @@ from pydantic import BaseModel, Field
 
 from app.agent.llm import LLMError, LLMProvider, create_provider
 from app.agent.loop import AgentLoop, TaskState
+from app.agent.routines import RoutineStore, TaskHistoryStore, build_routine_from_task_dict
 from app.config import Settings, get_settings
 from app.executors import AndroidAdbExecutor, Executor, WindowsExecutor
-from app.safety import AuditLogger, GlobalKillSwitch, SafetyPolicy
+from app.executors.android_adb_executor import AdbError
+from app.safety import (
+    AUTH_COOKIE_NAME,
+    AuditLogger,
+    GlobalKillSwitch,
+    LocalAuthMiddleware,
+    SafetyPolicy,
+    extract_cookie_token,
+    extract_token_from_headers,
+    load_or_create_token,
+    verify_token,
+)
 from app.transcribe import (
     TranscriptionConfigError,
     TranscriptionError,
@@ -58,6 +70,32 @@ class UpdateSettingsRequest(BaseModel):
     max_steps: int | None = Field(default=None, ge=1, le=200)
     max_duration_seconds: int | None = Field(default=None, ge=10, le=3600)
     screenshot_max_width: int | None = Field(default=None, ge=320, le=3840)
+    voice_language: Literal["en-US", "en-IN", "te-IN", "hi-IN"] | None = None
+    wake_word_enabled: bool | None = None
+    wake_word: str | None = Field(default=None, max_length=60)
+    push_to_talk: bool | None = None
+    privacy_mask_passwords: bool | None = None
+    local_only_apps: str | None = None
+
+
+class SaveRoutineRequest(BaseModel):
+    """Payload for `POST /routines`."""
+
+    name: str = Field(..., min_length=1, max_length=80)
+    task_id: str = Field(..., min_length=1)
+
+
+class AndroidPairRequest(BaseModel):
+    """Payload for `POST /android/pair`."""
+
+    host_port: str = Field(..., min_length=3, max_length=100)
+    pairing_code: str = Field(..., min_length=4, max_length=12)
+
+
+class AndroidConnectRequest(BaseModel):
+    """Payload for `POST /android/connect`."""
+
+    host_port: str = Field(..., min_length=3, max_length=100)
 
 
 @dataclass
@@ -73,6 +111,16 @@ class RuntimeConfig:
     max_duration_seconds: int
     screenshot_max_width: int
     history_screenshots: int
+    voice_language: Literal["en-US", "en-IN", "te-IN", "hi-IN"] = "en-US"
+    wake_word_enabled: bool = False
+    wake_word: str = "hey desk"
+    push_to_talk: bool = False
+    privacy_mask_passwords: bool = True
+    local_only_apps: str = ""
+
+    @property
+    def local_only_app_list(self) -> list[str]:
+        return [item.strip().lower() for item in self.local_only_apps.split(",") if item.strip()]
 
     def resolve_model(self, provider: Literal["openrouter", "local_hf"], explicit: str | None = None) -> str:
         """Pick the model ID for `provider`: explicit -> per-provider -> legacy default."""
@@ -105,6 +153,13 @@ class RuntimeConfig:
             "has_openrouter_key": bool(settings.openrouter_api_key),
             "transcribe_available": is_transcription_configured(settings),
             "blocked_apps": settings.blocked_app_list,
+            "voice_language": self.voice_language,
+            "wake_word_enabled": self.wake_word_enabled,
+            "wake_word": self.wake_word,
+            "push_to_talk": self.push_to_talk,
+            "privacy_mask_passwords": self.privacy_mask_passwords,
+            "local_only_apps": self.local_only_apps,
+            "local_only_app_list": self.local_only_app_list,
         }
 
 
@@ -200,7 +255,15 @@ def create_app(
         max_duration_seconds=cfg.max_duration_seconds,
         screenshot_max_width=cfg.screenshot_max_width,
         history_screenshots=cfg.history_screenshots,
+        voice_language=cfg.voice_language,
+        wake_word_enabled=cfg.wake_word_enabled,
+        wake_word=cfg.wake_word,
+        push_to_talk=cfg.push_to_talk,
+        privacy_mask_passwords=cfg.privacy_mask_passwords,
+        local_only_apps=cfg.local_only_apps,
     )
+    routine_store = RoutineStore(cfg.resolved_routines_path)
+    history_store = TaskHistoryStore(cfg.resolved_history_path)
 
     recorder = None
     if cfg.record_training_data:
@@ -259,6 +322,9 @@ def create_app(
         lifespan=lifespan,
     )
 
+    auth_token = load_or_create_token(cfg.auth_token, cfg.resolved_token_file)
+    app.state.auth_token = auth_token
+
     # Allow serving the built Angular app directly from FastAPI (no dev-server proxy hop)
     @app.middleware("http")
     async def strip_api_prefix(request: Request, call_next):
@@ -266,6 +332,15 @@ def create_app(
         if path.startswith("/api/"):
             request.scope["path"] = path[4:] or "/"
         return await call_next(request)
+
+    # Enforce Host/Origin validation + random local token on REST endpoints
+    app.add_middleware(
+        LocalAuthMiddleware,
+        token=auth_token,
+        allowed_hosts=cfg.allowed_host_list,
+        allowed_origins=cfg.allowed_origin_list,
+        public_paths=("/health", "/docs", "/openapi.json", "/redoc"),
+    )
 
     def _stop_running_tasks() -> int:
         stopped = 0
@@ -328,19 +403,52 @@ def create_app(
             runtime.max_duration_seconds = body.max_duration_seconds
         if body.screenshot_max_width is not None:
             runtime.screenshot_max_width = body.screenshot_max_width
+        if body.voice_language is not None:
+            runtime.voice_language = body.voice_language
+        if body.wake_word_enabled is not None:
+            runtime.wake_word_enabled = body.wake_word_enabled
+        if body.wake_word is not None:
+            runtime.wake_word = body.wake_word.strip() or "hey desk"
+        if body.push_to_talk is not None:
+            runtime.push_to_talk = body.push_to_talk
+        if body.privacy_mask_passwords is not None:
+            runtime.privacy_mask_passwords = body.privacy_mask_passwords
+        if body.local_only_apps is not None:
+            runtime.local_only_apps = body.local_only_apps.strip()
         return runtime.to_public_dict(cfg)
+
+    def _find_task_dict(task_id: str) -> dict[str, Any] | None:
+        state = tasks.get(task_id)
+        if state is not None:
+            return state.to_dict()
+        for entry in history_store.load_recent(100):
+            if entry.get("task_id") == task_id:
+                return entry
+        return None
+
+    def _make_local_provider_factory() -> Callable[[], LLMProvider] | None:
+        if not runtime.local_model_id.strip():
+            return None
+        return lambda: prov_factory("local_hf", runtime.local_model_id.strip(), cfg)
 
     @app.get("/tasks")
     async def list_tasks() -> list[dict[str, Any]]:
-        ordered = sorted(tasks.values(), key=lambda t: t.created_at, reverse=True)
-        return [t.to_dict() for t in ordered[:50]]
+        by_id: dict[str, dict[str, Any]] = {}
+        for entry in history_store.load_recent(50):
+            tid = str(entry.get("task_id", ""))
+            if tid:
+                by_id[tid] = entry
+        for tid, st in tasks.items():
+            by_id[tid] = st.to_dict()
+        ordered = sorted(by_id.values(), key=lambda t: str(t.get("created_at", "")), reverse=True)
+        return ordered[:50]
 
     @app.get("/tasks/{task_id}")
     async def get_task(task_id: str) -> dict[str, Any]:
-        state = tasks.get(task_id)
-        if state is None:
+        found = _find_task_dict(task_id)
+        if found is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
-        return state.to_dict()
+        return found
 
     @app.post("/tasks", status_code=202)
     async def start_task(body: CreateTaskRequest) -> dict[str, Any]:
@@ -390,6 +498,9 @@ def create_app(
             history_screenshots=runtime.history_screenshots,
             event_callback=ws_manager.broadcast,
             training_recorder=recorder,
+            privacy_mask_passwords=runtime.privacy_mask_passwords,
+            local_only_apps=runtime.local_only_app_list,
+            local_provider_factory=_make_local_provider_factory(),
         )
 
         tasks[task_id] = state
@@ -397,13 +508,178 @@ def create_app(
 
         async def _runner() -> TaskState:
             try:
-                return await loop.run(state)
+                res = await loop.run(state)
+                history_store.append(res.to_dict())
+                return res
             finally:
                 active_loops.pop(task_id, None)
                 active_handles.pop(task_id, None)
 
         active_handles[task_id] = asyncio.create_task(_runner())
         return state.to_dict()
+
+    @app.post("/tasks/{task_id}/replay", status_code=202)
+    async def replay_task(task_id: str) -> dict[str, Any]:
+        found = _find_task_dict(task_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+        return await start_task(
+            CreateTaskRequest(
+                task=str(found.get("task_text", "")),
+                executor=found.get("executor") if found.get("executor") in {"windows", "android"} else None,
+            )
+        )
+
+    @app.post("/tasks/{task_id}/steps/{step_num}/undo")
+    async def undo_step(task_id: str, step_num: int) -> dict[str, Any]:
+        found = _find_task_dict(task_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+        target_step = next(
+            (s for s in (found.get("steps") or []) if int(s.get("step", -1)) == step_num),
+            None,
+        )
+        if target_step is None:
+            raise HTTPException(status_code=404, detail=f"Step {step_num} not found in task '{task_id}'.")
+        undo_meta = target_step.get("undo") or {}
+        if not undo_meta.get("undoable"):
+            raise HTTPException(
+                status_code=400,
+                detail=str(undo_meta.get("label") or "This action is not undoable."),
+            )
+        undo_action = str(undo_meta.get("undo_action", ""))
+        undo_args = dict(undo_meta.get("undo_args") or {})
+        exec_choice = found.get("executor") if found.get("executor") in {"windows", "android"} else runtime.executor
+        executor = exec_factory(exec_choice, runtime.screenshot_max_width, cfg)
+        active_window = await asyncio.to_thread(executor.get_active_window_title)
+        decision = safety_policy.evaluate(undo_action, undo_args, active_window=active_window, reason="user undo")
+        if decision.blocked:
+            raise HTTPException(status_code=403, detail=decision.reason)
+        if undo_action == "press_key":
+            await asyncio.to_thread(executor.press_key, str(undo_args["key_or_combo"]))
+        elif undo_action == "focus_window":
+            from app.executors import windows_actions
+
+            await asyncio.to_thread(windows_actions.focus_window, str(undo_args.get("title_query", "")))
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported undo action '{undo_action}'.")
+        auditor.record(
+            source="undo",
+            executor=executor.name,
+            task_id=task_id,
+            action=undo_action,
+            params=undo_args,
+            active_window=active_window,
+            decision=decision,
+            status="ok",
+        )
+        return {"task_id": task_id, "step": step_num, "undone": True, "label": undo_meta.get("label", "")}
+
+    @app.get("/routines")
+    async def list_routines() -> list[dict[str, Any]]:
+        return [r.to_dict() for r in routine_store.list_all()]
+
+    @app.post("/routines", status_code=201)
+    async def save_routine(body: SaveRoutineRequest) -> dict[str, Any]:
+        found = _find_task_dict(body.task_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Task '{body.task_id}' not found.")
+        try:
+            routine = build_routine_from_task_dict(body.name, found)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        routine_store.save(routine)
+        return routine.to_dict()
+
+    @app.delete("/routines/{name}")
+    async def delete_routine(name: str) -> dict[str, Any]:
+        deleted = routine_store.delete(name)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Routine '{name}' not found.")
+        return {"name": name, "deleted": True}
+
+    @app.post("/routines/{name}/run", status_code=202)
+    async def run_routine(name: str) -> dict[str, Any]:
+        routine = routine_store.get(name)
+        if routine is None:
+            raise HTTPException(status_code=404, detail=f"Routine '{name}' not found.")
+        for existing in tasks.values():
+            if existing.status in {"queued", "running", "waiting_confirmation"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Task '{existing.task_id}' is already running. Stop it first.",
+                )
+        exec_choice = routine.executor if routine.executor in {"windows", "android"} else runtime.executor
+        executor = exec_factory(exec_choice, runtime.screenshot_max_width, cfg)
+        model_choice = runtime.resolve_model(runtime.llm_provider)
+        try:
+            provider = prov_factory(runtime.llm_provider, model_choice, cfg)
+        except LLMError:
+            # Allow routine replay even without an LLM configured (fails only if fallback is needed)
+            class _NoopProvider(LLMProvider):
+                provider_name = "none"
+
+                async def next_action(self, **kwargs):
+                    raise LLMError("Routine target missing and no LLM provider is configured for fallback.")
+
+            provider = _NoopProvider(model="", api_key="")
+
+        task_id = uuid.uuid4().hex[:12]
+        state = TaskState(
+            task_id=task_id,
+            task_text=routine.task_text or f"Routine: {routine.name}",
+            executor_name=executor.name,
+            provider_name=provider.provider_name,
+            model=provider.model,
+            max_steps=runtime.max_steps,
+            max_duration_seconds=runtime.max_duration_seconds,
+        )
+        loop = AgentLoop(
+            executor=executor,
+            provider=provider,
+            policy=safety_policy,
+            audit_logger=auditor,
+            max_steps=runtime.max_steps,
+            max_duration_seconds=runtime.max_duration_seconds,
+            history_screenshots=runtime.history_screenshots,
+            event_callback=ws_manager.broadcast,
+            training_recorder=recorder,
+            privacy_mask_passwords=runtime.privacy_mask_passwords,
+            local_only_apps=runtime.local_only_app_list,
+            local_provider_factory=_make_local_provider_factory(),
+        )
+        tasks[task_id] = state
+        active_loops[task_id] = loop
+
+        async def _routine_runner() -> TaskState:
+            try:
+                res = await loop.run_routine(state, routine)
+                history_store.append(res.to_dict())
+                return res
+            finally:
+                active_loops.pop(task_id, None)
+                active_handles.pop(task_id, None)
+
+        active_handles[task_id] = asyncio.create_task(_routine_runner())
+        return state.to_dict()
+
+    @app.post("/android/pair")
+    async def android_pair(body: AndroidPairRequest) -> dict[str, Any]:
+        adb_exec = AndroidAdbExecutor(adb_path=cfg.adb_path, device_serial=cfg.adb_device)
+        try:
+            msg = await asyncio.to_thread(adb_exec.pair_wireless, body.host_port, body.pairing_code)
+            return {"ok": True, "message": msg}
+        except AdbError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/android/connect")
+    async def android_connect(body: AndroidConnectRequest) -> dict[str, Any]:
+        adb_exec = AndroidAdbExecutor(adb_path=cfg.adb_path, device_serial=cfg.adb_device)
+        try:
+            msg = await asyncio.to_thread(adb_exec.connect_wireless, body.host_port)
+            return {"ok": True, "message": msg}
+        except AdbError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/tasks/{task_id}/stop")
     async def stop_task(task_id: str) -> dict[str, Any]:
@@ -457,6 +733,16 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        # Require valid local auth token via query param or HttpOnly cookie BEFORE accept
+        candidate = (
+            ws.query_params.get("token", "").strip()
+            or extract_token_from_headers(ws.headers)
+            or extract_cookie_token(ws.headers)
+        )
+        if not verify_token(candidate, auth_token):
+            await ws.close(code=4401)
+            return
+
         await ws_manager.connect(ws)
         try:
             # Send current snapshot so freshly opened UI tabs see any active task
@@ -481,7 +767,7 @@ def create_app(
     # Serve the compiled production Angular frontend directly if built (22x smaller & much faster!)
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist" / "frontend" / "browser"
     if dist_dir.exists() and (dist_dir / "index.html").exists():
-        reserved_prefixes = ("health", "settings", "tasks", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
+        reserved_prefixes = ("health", "settings", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):
@@ -490,7 +776,18 @@ def create_app(
             candidate = (dist_dir / full_path).resolve()
             if full_path and candidate.is_file() and dist_dir.resolve() in candidate.parents:
                 return FileResponse(candidate)
-            return FileResponse(dist_dir / "index.html")
+            # Set HttpOnly SameSite=Strict cookie on the local SPA entry page so the
+            # standalone desktop window authenticates seamlessly with zero manual copy-paste.
+            resp = FileResponse(dist_dir / "index.html")
+            resp.set_cookie(
+                key=AUTH_COOKIE_NAME,
+                value=auth_token,
+                httponly=True,
+                samesite="strict",
+                secure=False,
+                path="/",
+            )
+            return resp
 
     return app
 

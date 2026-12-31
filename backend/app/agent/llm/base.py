@@ -48,12 +48,23 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class AgentTurn:
-    """Result of one LLM reasoning turn."""
+    """Result of one LLM reasoning turn.
+
+    Supports either a single `tool_call` or a multi-action batch via `tool_calls`.
+    """
 
     tool_call: ToolCall | None
     text: str = ""
     usage: TokenUsage = field(default_factory=TokenUsage)
     raw_error: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+
+    @property
+    def all_tool_calls(self) -> list[ToolCall]:
+        """Return ordered list of requested tool calls (1 or more)."""
+        if self.tool_calls:
+            return list(self.tool_calls)
+        return [self.tool_call] if self.tool_call is not None else []
 
 
 @dataclass

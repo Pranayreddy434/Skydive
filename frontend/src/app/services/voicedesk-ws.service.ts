@@ -20,7 +20,14 @@ export class VoiceDeskWsService implements OnDestroy {
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    let token = '';
+    try {
+      token = sessionStorage.getItem('voicedesk_auth_token') || '';
+    } catch {
+      token = '';
+    }
+    const query = token ? `?token=${encodeURIComponent(token)}` : '';
+    const wsUrl = `${protocol}//${window.location.host}/ws${query}`;
 
     this.connectionState.set(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 

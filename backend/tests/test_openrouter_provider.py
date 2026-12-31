@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.agent.llm.base import LLMError, create_provider
-from app.agent.llm.openrouter_provider import OpenRouterProvider
+from app.agent.llm.base import HistoryItem, LLMError, create_provider
+from app.agent.llm.openrouter_provider import OpenRouterProvider, build_openrouter_messages
 
 
 def test_create_provider_openrouter_and_validation():
@@ -124,3 +124,56 @@ async def test_openrouter_handles_invalid_tool_json():
     )
     assert turn.tool_call is None
     assert "Invalid tool JSON" in turn.raw_error
+
+
+@pytest.mark.asyncio
+async def test_openrouter_parses_multi_action_batch_capped_at_five():
+    raw_calls = [
+        SimpleNamespace(
+            id=f"call_{i}",
+            function=SimpleNamespace(
+                name="click",
+                arguments=f'{{"x": {i * 10}, "y": 20, "reason": "step {i}"}}',
+            ),
+        )
+        for i in range(7)
+    ]
+    fake_resp = SimpleNamespace(
+        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=60),
+        choices=[SimpleNamespace(message=SimpleNamespace(content="batch", tool_calls=raw_calls))],
+    )
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=AsyncMock(return_value=fake_resp))
+        )
+    )
+    provider = OpenRouterProvider(model="test/model", api_key="sk-or-test", client=fake_client)
+    turn = await provider.next_action(
+        system_prompt="sys",
+        task="do batch",
+        latest_screenshot=b"\x89PNGfake",
+        history=[],
+    )
+    assert len(turn.all_tool_calls) == 5
+    assert turn.tool_call == turn.all_tool_calls[0]
+    assert [c.arguments["x"] for c in turn.all_tool_calls] == [0, 10, 20, 30, 40]
+
+
+def test_openrouter_history_screenshot_label_says_before_step():
+    hist = [
+        HistoryItem(
+            step=2,
+            action_name="click",
+            action_args={"x": 10, "y": 20},
+            result_text="Clicked",
+            screenshot_bytes=b"\x89PNGfake",
+        )
+    ]
+    msgs = build_openrouter_messages("sys", "task", hist, b"\x89PNGlatest")
+    texts = [
+        part["text"]
+        for part in msgs[1]["content"]
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+    assert any("before step 2" in t for t in texts)
+    assert not any("after step 2" in t for t in texts)

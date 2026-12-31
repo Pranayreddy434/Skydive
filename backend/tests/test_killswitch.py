@@ -9,6 +9,7 @@ from app.safety.killswitch import (
     MOD_CONTROL,
     MOD_NOREPEAT,
     MOD_SHIFT,
+    DoubleTapEscTracker,
     GlobalKillSwitch,
     parse_hotkey,
 )
@@ -36,6 +37,22 @@ def test_parse_hotkey_rejects_invalid_combos():
 
 
 def test_killswitch_disabled_when_hotkey_empty():
-    ks = GlobalKillSwitch("", lambda: None)
+    ks = GlobalKillSwitch("", lambda: None, enable_double_esc=False)
     assert ks.start() is False
     ks.stop()
+
+
+def test_double_tap_esc_tracker():
+    tracker = DoubleTapEscTracker(window_seconds=0.6)
+    # Single press + hold + release -> no trigger
+    assert tracker.update(True, 1.0) is False
+    assert tracker.update(True, 1.1) is False
+    assert tracker.update(False, 1.2) is False
+    # Second tap within 0.6s -> triggers once
+    assert tracker.update(True, 1.45) is True
+    assert tracker.update(False, 1.5) is False
+    # Third tap soon after does not immediately re-trigger (reset)
+    assert tracker.update(True, 1.7) is False
+    # Wait past window, then press again -> no trigger
+    assert tracker.update(False, 2.5) is False
+    assert tracker.update(True, 2.6) is False

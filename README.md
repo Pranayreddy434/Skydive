@@ -6,7 +6,7 @@
 
 > **Privacy notice:** Screenshots are **never** sent anywhere except your configured AI model provider (or the MCP client you explicitly connect, such as Claude Desktop). Close password managers, banking sites, and private chats before running tasks.
 
-> **API cost warning:** Sending screenshots on every step consumes significant vision tokens and can cost money quickly. VoiceDesk downscales screenshots (default `1280px` wide) and trims old screenshots from history (`VOICEDESK_HISTORY_SCREENSHOTS=2`), but you should still monitor your Anthropic/OpenAI billing dashboard and keep `VOICEDESK_MAX_STEPS` reasonable (default `25`).
+> **API cost warning:** Sending screenshots on every step consumes significant vision tokens and can cost money quickly. VoiceDesk downscales screenshots (default `1280px` wide) and trims old screenshots from history (`VOICEDESK_HISTORY_SCREENSHOTS=1`), but you should still monitor your Anthropic/OpenAI billing dashboard and keep `VOICEDESK_MAX_STEPS` reasonable (default `25`).
 
 ---
 

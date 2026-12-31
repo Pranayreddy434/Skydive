@@ -96,6 +96,35 @@ class Settings(BaseSettings):
     audit_log_path: str = Field(
         default="logs/actions.jsonl", alias="VOICEDESK_AUDIT_LOG_PATH"
     )
+    # Privacy mode (Phase 3)
+    privacy_mask_passwords: bool = Field(
+        default=True, alias="VOICEDESK_PRIVACY_MASK_PASSWORDS"
+    )
+    local_only_apps: str = Field(
+        default="", alias="VOICEDESK_LOCAL_ONLY_APPS"
+    )
+    # Voice / Indian-language / Wake-word / PTT defaults (Phase 3)
+    voice_language: Literal["en-US", "en-IN", "te-IN", "hi-IN"] = Field(
+        default="en-US", alias="VOICEDESK_VOICE_LANGUAGE"
+    )
+    wake_word_enabled: bool = Field(
+        default=False, alias="VOICEDESK_WAKE_WORD_ENABLED"
+    )
+    wake_word: str = Field(
+        default="hey desk", alias="VOICEDESK_WAKE_WORD"
+    )
+    push_to_talk: bool = Field(
+        default=False, alias="VOICEDESK_PUSH_TO_TALK"
+    )
+    # Auth (random token auto-generated if blank)
+    auth_token: str = Field(default="", alias="VOICEDESK_AUTH_TOKEN")
+    auth_token_file: str = Field(default="logs/.auth_token", alias="VOICEDESK_AUTH_TOKEN_FILE")
+    allowed_hosts: str = Field(
+        default="127.0.0.1,localhost,::1,testserver", alias="VOICEDESK_ALLOWED_HOSTS"
+    )
+    allowed_origins: str = Field(
+        default="127.0.0.1,localhost,::1,testserver", alias="VOICEDESK_ALLOWED_ORIGINS"
+    )
 
     # Optional Whisper-compatible transcription
     transcribe_api_key: str = Field(default="", alias="VOICEDESK_TRANSCRIBE_API_KEY")
@@ -133,6 +162,35 @@ class Settings(BaseSettings):
         if path.is_absolute():
             return path
         return _REPO_ROOT / path
+
+    @property
+    def resolved_token_file(self) -> Path:
+        """Resolve the local auth token file relative to the backend directory."""
+        path = Path(self.auth_token_file)
+        if path.is_absolute():
+            return path
+        backend_root = Path(__file__).resolve().parents[1]
+        return backend_root / path
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [h.strip().lower() for h in self.allowed_hosts.split(",") if h.strip()]
+
+    @property
+    def allowed_origin_list(self) -> list[str]:
+        return [o.strip().lower() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def local_only_app_list(self) -> list[str]:
+        return [item.strip().lower() for item in self.local_only_apps.split(",") if item.strip()]
+
+    @property
+    def resolved_routines_path(self) -> Path:
+        return self.resolved_audit_log_path.parent / "routines.json"
+
+    @property
+    def resolved_history_path(self) -> Path:
+        return self.resolved_audit_log_path.parent / "task_history.jsonl"
 
 
 @lru_cache(maxsize=1)

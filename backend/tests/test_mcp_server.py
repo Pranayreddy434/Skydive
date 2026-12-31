@@ -1,4 +1,4 @@
-"""Unit tests for the VoiceDesk FastMCP server."""
+"""Unit tests for the VoiceDesk FastMCP server (no model self-approval!)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.executors.base import Executor, ScreenshotResult
+from app.executors.base import ControlInfo, Executor, ScreenshotResult
 from app.mcp_server.server import create_mcp_server
 from app.safety import AuditLogger, SafetyPolicy
 
@@ -18,9 +18,9 @@ class FakeExecutor(Executor):
     def __init__(self) -> None:
         self.actions: list[tuple] = []
         self.active_window = "Untitled - Notepad"
+        self.control: ControlInfo | None = None
 
     def screenshot(self) -> ScreenshotResult:
-        # Minimal valid 1x1 PNG bytes
         png = (
             b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
             b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
@@ -55,14 +55,18 @@ class FakeExecutor(Executor):
     def get_active_window_title(self) -> str:
         return self.active_window
 
+    def inspect_control(self, x: int | None = None, y: int | None = None) -> ControlInfo | None:
+        return self.control
+
 
 @pytest.mark.asyncio
-async def test_mcp_exposes_all_required_tools(tmp_path: Path):
+async def test_mcp_exposes_all_required_tools_without_confirm_param(tmp_path: Path):
     fake = FakeExecutor()
     mcp = create_mcp_server(
         fake,
         policy=SafetyPolicy(["1password"]),
         audit_logger=AuditLogger(tmp_path / "audit.jsonl"),
+        approval_callback=lambda *_: False,
     )
     tools = await mcp.list_tools()
     tool_names = {t.name for t in tools}
@@ -79,15 +83,28 @@ async def test_mcp_exposes_all_required_tools(tmp_path: Path):
     }
     assert expected.issubset(tool_names)
 
+    # Confirm the model CANNOT pass a `confirm` argument to self-approve!
+    for tool in tools:
+        props = (tool.inputSchema or {}).get("properties", {})
+        assert "confirm" not in props, f"Tool '{tool.name}' must not expose confirm param!"
+
 
 @pytest.mark.asyncio
-async def test_mcp_tools_enforce_safety_and_audit(tmp_path: Path):
+async def test_mcp_tools_enforce_out_of_band_approval_and_audit(tmp_path: Path):
     log_path = tmp_path / "audit.jsonl"
     fake = FakeExecutor()
+    approvals = [False, True]
+    callback_calls: list[tuple[str, str]] = []
+
+    def user_channel(action: str, params: dict, category: str, reason: str) -> bool:
+        callback_calls.append((action, category))
+        return approvals.pop(0)
+
     mcp = create_mcp_server(
         fake,
         policy=SafetyPolicy(["1password"]),
         audit_logger=AuditLogger(log_path),
+        approval_callback=user_channel,
     )
 
     # Normal action succeeds
@@ -95,17 +112,18 @@ async def test_mcp_tools_enforce_safety_and_audit(tmp_path: Path):
     assert "OK" in str(res)
     assert ("type_text", "hello") in fake.actions
 
-    # Sensitive action requires confirmation first
+    # Sensitive action denied when out-of-band user callback returns False
     res2 = await mcp.call_tool("press_key", {"key_or_combo": "shift+delete"})
-    assert "CONFIRMATION_REQUIRED" in str(res2)
+    assert "DENIED" in str(res2)
     assert not any(a[0] == "press_key" for a in fake.actions)
 
-    # Retry with confirm=True succeeds
-    res3 = await mcp.call_tool("press_key", {"key_or_combo": "shift+delete", "confirm": True})
+    # Sensitive action succeeds ONLY when out-of-band user callback returns True
+    res3 = await mcp.call_tool("press_key", {"key_or_combo": "shift+delete"})
     assert "OK" in str(res3)
     assert ("press_key", "shift+delete") in fake.actions
+    assert callback_calls == [("press_key", "delete_files"), ("press_key", "delete_files")]
 
-    # Blocked app refuses action
+    # Blocked app refuses action without calling approval callback
     fake.active_window = "1Password"
     res4 = await mcp.call_tool("click", {"x": 50, "y": 50})
     assert "BLOCKED" in str(res4)
@@ -119,6 +137,5 @@ async def test_mcp_tools_enforce_safety_and_audit(tmp_path: Path):
     entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     statuses = [e["status"] for e in entries]
     assert "ok" in statuses
-    assert "confirmation_required" in statuses
+    assert "confirmation_denied" in statuses
     assert "blocked" in statuses
-

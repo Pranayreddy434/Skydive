@@ -36,15 +36,18 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
           </svg>
         </button>
 
-        <!-- Live Waveform Pulse (click only to mute/unmute or grant mic once) -->
+        <!-- Live Waveform Pulse (mute/unmute, grant mic, or hold for push-to-talk) -->
         <button
           type="button"
           class="wave-btn"
           [class.listening]="voice.listening() && !store.isRunning()"
           [class.working]="store.isRunning()"
-          [class.paused]="voice.muted() || voice.needsUserGesture()"
+          [class.paused]="(voice.muted() || voice.needsUserGesture()) && !voice.pttActive()"
           (click)="handleMicToggle()"
-          [title]="voice.needsUserGesture() ? 'Click once to allow microphone' : (voice.muted() ? 'Unmute' : 'Pause listening')"
+          (pointerdown)="onMicPointerDown()"
+          (pointerup)="onMicPointerUp()"
+          (pointerleave)="onMicPointerUp()"
+          [title]="voice.pushToTalk() ? 'Hold to speak (Push-to-Talk)' : (voice.needsUserGesture() ? 'Click once to allow microphone' : (voice.muted() ? 'Unmute' : 'Pause listening'))"
           aria-label="Toggle voice listening"
         >
           <span class="bar b1"></span>
@@ -98,6 +101,20 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
           </svg>
         </button>
 
+        <!-- History & Routines link -->
+        <a routerLink="/history" class="icon-btn" title="History & Routines" aria-label="History and Routines">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2"
+            />
+          </svg>
+        </a>
+
         <!-- Settings link -->
         <a routerLink="/settings" class="icon-btn" title="Settings" aria-label="Settings">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -140,6 +157,9 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
             </span>
             <span class="muted drawer-meta">
               {{ store.steps().length }} steps · {{ store.tokenUsage().total_tokens }} tok
+              @if (store.taskStatus() === 'completed' && store.currentTaskId()) {
+                <button type="button" class="mini-save-btn" (click)="saveCurrentAsRoutine()">Save Routine</button>
+              }
             </span>
           </div>
 
@@ -571,6 +591,21 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
       font-size: 0.9rem;
     }
 
+    .mini-save-btn {
+      margin-left: 0.45rem;
+      padding: 0.16rem 0.45rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--text);
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+
+    .mini-save-btn:hover {
+      background: rgba(56, 189, 248, 0.28);
+    }
+
     .lightbox-panel {
       width: min(960px, 95vw);
       background: var(--glass-strong);
@@ -637,7 +672,46 @@ export class ControlPageComponent implements OnDestroy {
     window.removeEventListener('pointerup', this.onPointerUp);
   };
 
+  private readonly onKeyDown = (e: KeyboardEvent) => {
+    if (!this.voice.pushToTalk() || e.code !== 'Space' || e.repeat) {
+      return;
+    }
+    const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      return;
+    }
+    e.preventDefault();
+    this.voice.startPushToTalk();
+  };
+
+  private readonly onKeyUp = (e: KeyboardEvent) => {
+    if (!this.voice.pushToTalk() || e.code !== 'Space') {
+      return;
+    }
+    if (this.voice.pttActive()) {
+      e.preventDefault();
+      this.voice.stopPushToTalk();
+    }
+  };
+
   constructor() {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+
+    // Keep VoiceInputService synced with Settings (language, wake word, push-to-talk)
+    effect(() => {
+      const s = this.store.settings();
+      if (!s) {
+        return;
+      }
+      this.voice.configure({
+        language: s.voice_language ?? 'en-US',
+        wakeWordEnabled: Boolean(s.wake_word_enabled),
+        wakeWord: s.wake_word ?? 'hey desk',
+        pushToTalk: Boolean(s.push_to_talk),
+      });
+    });
+
     // Trigger mic synchronously inside the user's "Start Listening" click gesture
     this.store.registerPrivacyAcceptedHook(() => {
       if (!this.startedAlwaysListen) {
@@ -664,13 +738,21 @@ export class ControlPageComponent implements OnDestroy {
 
   placeholderText(): string {
     if (this.store.isRunning()) {
-      return 'Working… speak or type to redirect, or press Esc twice to stop';
+      return 'Working… say "stop" / "ఆపు" / "रुको" or double-tap Esc';
+    }
+    if (this.voice.pushToTalk()) {
+      return this.voice.pttActive() ? 'Release to send command…' : 'Hold Space or mic button to speak…';
     }
     if (this.voice.needsUserGesture()) {
       return 'Click the waveform once to enable voice, or type here…';
     }
     if (this.voice.muted()) {
       return 'Mic paused — type a command and press Enter…';
+    }
+    if (this.voice.wakeWordEnabled()) {
+      return this.voice.wakeArmed()
+        ? 'Awake — speak your command…'
+        : `Say "${this.voice.wakeWord()}" + command, or type…`;
     }
     return 'Listening… speak naturally or type and press Enter';
   }
@@ -681,16 +763,50 @@ export class ControlPageComponent implements OnDestroy {
         this.commandText = '';
         void this.store.startTask(spokenText);
       },
-      () => !this.store.isRunning()
+      () => !this.store.isRunning(),
+      () => void this.store.stopActiveTask()
     );
   }
 
+  onMicPointerDown(): void {
+    if (this.voice.pushToTalk()) {
+      this.voice.startPushToTalk();
+    }
+  }
+
+  onMicPointerUp(): void {
+    if (this.voice.pushToTalk() && this.voice.pttActive()) {
+      this.voice.stopPushToTalk();
+    }
+  }
+
   handleMicToggle(): void {
+    if (this.voice.pushToTalk()) {
+      return;
+    }
     if (this.voice.needsUserGesture()) {
       this.beginListening();
       return;
     }
     this.voice.setMuted(!this.voice.muted());
+  }
+
+  async saveCurrentAsRoutine(): Promise<void> {
+    const id = this.store.currentTaskId();
+    if (!id) {
+      return;
+    }
+    const suggested = this.store.transcript().slice(0, 32) || 'My Routine';
+    const name = window.prompt('Save this task as a routine (0 LLM tokens on replay):', suggested);
+    if (!name || !name.trim()) {
+      return;
+    }
+    try {
+      await this.store.saveRoutine(name.trim(), id);
+      this.store.uiMessage.set(`Saved routine '${name.trim()}'.`);
+    } catch (err: any) {
+      this.store.taskError.set(err?.error?.detail ?? String(err));
+    }
   }
 
   submitText(): void {
@@ -716,5 +832,7 @@ export class ControlPageComponent implements OnDestroy {
   ngOnDestroy(): void {
     this.voice.stop();
     this.onPointerUp();
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
   }
 }

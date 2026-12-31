@@ -37,18 +37,78 @@ export class VoiceInputService {
   readonly interimTranscript = signal('');
   readonly voiceError = signal('');
   readonly needsUserGesture = signal(false);
+  readonly wakeArmed = signal(false);
+  readonly language = signal<string>('en-US');
+  readonly wakeWordEnabled = signal<boolean>(false);
+  readonly wakeWord = signal<string>('hey desk');
+  readonly pushToTalk = signal<boolean>(false);
+  readonly pttActive = signal<boolean>(false);
 
   private recognition: SpeechRecognitionLike | null = null;
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
   private restartTimer: number | null = null;
   private silenceSubmitTimer: number | null = null;
+  private wakeArmedTimer: number | null = null;
   private latestInterim = '';
   private continuousEnabled = false;
   private onFinalHandler: ((text: string) => void) | null = null;
+  private onStopCommandHandler: (() => void) | null = null;
   private canAcceptHandler: (() => boolean) | null = null;
   private lastSubmitted = '';
   private lastSubmittedAt = 0;
+
+  configure(opts: {
+    language?: string;
+    wakeWordEnabled?: boolean;
+    wakeWord?: string;
+    pushToTalk?: boolean;
+  }): void {
+    const langChanged = opts.language && opts.language !== this.language();
+    if (opts.language) {
+      this.language.set(opts.language);
+    }
+    if (opts.wakeWordEnabled !== undefined) {
+      this.wakeWordEnabled.set(opts.wakeWordEnabled);
+    }
+    if (opts.wakeWord !== undefined) {
+      this.wakeWord.set((opts.wakeWord || 'hey desk').trim().toLowerCase());
+    }
+    if (opts.pushToTalk !== undefined) {
+      this.pushToTalk.set(opts.pushToTalk);
+      if (opts.pushToTalk && this.recognition) {
+        this.clearRestartTimer();
+        this.recognition.stop();
+        this.recognition = null;
+        this.listening.set(false);
+      } else if (!opts.pushToTalk && this.continuousEnabled && !this.muted() && !this.recognition) {
+        this.launchContinuousSession();
+      }
+    }
+    // Restart recognition when voice language changes so the new locale applies right away
+    if (langChanged && this.recognition) {
+      this.recognition.stop();
+    }
+  }
+
+  private isStopPhrase(text: string): boolean {
+    const norm = text.trim().toLowerCase().replace(/[.!?,;:]+/g, '');
+    return (
+      norm === 'stop' ||
+      norm === 'stop now' ||
+      norm === 'cancel' ||
+      norm === 'abort' ||
+      norm === 'ఆపు' ||
+      norm === 'ఆపండి' ||
+      norm === 'aapu' ||
+      norm === 'aapandi' ||
+      norm === 'रुको' ||
+      norm === 'रुक जाओ' ||
+      norm === 'बंद करो' ||
+      norm === 'ruko' ||
+      norm === 'band karo'
+    );
+  }
 
   get webSpeechSupported(): boolean {
     const win = window as unknown as Record<string, unknown>;
@@ -66,10 +126,12 @@ export class VoiceInputService {
    */
   startAlwaysListening(
     onFinal: (text: string) => void,
-    canAccept: () => boolean
+    canAccept: () => boolean,
+    onStopCommand?: () => void
   ): void {
     this.onFinalHandler = onFinal;
     this.canAcceptHandler = canAccept;
+    this.onStopCommandHandler = onStopCommand ?? null;
     this.continuousEnabled = true;
     this.muted.set(false);
     this.voiceError.set('');
@@ -82,18 +144,53 @@ export class VoiceInputService {
       return;
     }
 
-    this.launchContinuousSession();
+    if (!this.pushToTalk()) {
+      this.launchContinuousSession();
+    }
   }
 
-  private launchContinuousSession(): void {
-    if (!this.continuousEnabled || this.muted() || this.recognition) {
+  startPushToTalk(): void {
+    if (!this.webSpeechSupported) {
+      this.voiceError.set('Push-to-talk requires Chrome or Edge (Web Speech API).');
+      return;
+    }
+    this.pttActive.set(true);
+    this.muted.set(false);
+    this.launchContinuousSession(true);
+  }
+
+  stopPushToTalk(): void {
+    this.pttActive.set(false);
+    this.clearSilenceSubmitTimer();
+    if (this.latestInterim.trim()) {
+      const pending = this.latestInterim.trim();
+      this.latestInterim = '';
+      this.interimTranscript.set('');
+      this.dispatchFinal(pending, true);
+    }
+    if (this.recognition) {
+      try {
+        this.recognition.stop();
+      } catch {
+        // ignore
+      }
+      this.recognition = null;
+    }
+    this.listening.set(false);
+  }
+
+  private launchContinuousSession(isPtt = false): void {
+    if ((!this.continuousEnabled && !isPtt) || this.muted() || this.recognition) {
+      return;
+    }
+    if (this.pushToTalk() && !isPtt) {
       return;
     }
 
     const win = window as unknown as Record<string, new () => SpeechRecognitionLike>;
     const Ctor = win['SpeechRecognition'] || win['webkitSpeechRecognition'];
     const rec = new Ctor();
-    rec.lang = navigator.language || 'en-US';
+    rec.lang = this.language() || navigator.language || 'en-US';
     rec.continuous = true;
     rec.interimResults = true;
 
@@ -114,12 +211,22 @@ export class VoiceInputService {
           interim += (interim ? ' ' : '') + piece;
         }
       }
-      if (interim && (!this.canAcceptHandler || this.canAcceptHandler())) {
-        this.latestInterim = interim;
-        this.interimTranscript.set(interim);
-        // Snappy silence trigger: 320ms for short complete commands, 420ms otherwise
-        const delayMs = this.isShortCompleteCommand(interim) ? 320 : 420;
-        this.scheduleSilenceSubmit(interim, delayMs);
+      if (interim) {
+        // Spoken "stop" ALWAYS works immediately, even while a task is running!
+        if (this.isStopPhrase(interim)) {
+          this.clearSilenceSubmitTimer();
+          this.latestInterim = '';
+          this.interimTranscript.set('');
+          this.dispatchFinal(interim);
+          return;
+        }
+        if (!this.canAcceptHandler || this.canAcceptHandler()) {
+          this.latestInterim = interim;
+          this.interimTranscript.set(interim);
+          // Snappy silence trigger: 320ms for short complete commands, 420ms otherwise
+          const delayMs = this.isShortCompleteCommand(interim) ? 320 : 420;
+          this.scheduleSilenceSubmit(interim, delayMs);
+        }
       }
     };
 
@@ -146,7 +253,7 @@ export class VoiceInputService {
     rec.onend = () => {
       this.recognition = null;
       this.listening.set(false);
-      if (this.continuousEnabled && !this.muted()) {
+      if (this.continuousEnabled && !this.muted() && !this.pushToTalk()) {
         // Hot restart in 60ms so the first syllable of the next command isn't clipped
         this.scheduleRestart(60);
       }
@@ -166,14 +273,54 @@ export class VoiceInputService {
     }
   }
 
-  private dispatchFinal(text: string): void {
-    const cleaned = text.trim();
+  private dispatchFinal(text: string, bypassWakeWord = false): void {
+    let cleaned = text.trim();
     if (!cleaned) {
       return;
     }
+    // Spoken "stop" ALWAYS works immediately — regardless of wake word or running state!
+    if (this.isStopPhrase(cleaned)) {
+      this.onStopCommandHandler?.();
+      if (this.recognition && this.continuousEnabled) {
+        try {
+          this.recognition.abort ? this.recognition.abort() : this.recognition.stop();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
     if (this.canAcceptHandler && !this.canAcceptHandler()) {
       return;
     }
+
+    // Optional wake word gate (e.g. "Hey Desk open Notepad")
+    if (this.wakeWordEnabled() && !bypassWakeWord && !this.pushToTalk()) {
+      const wake = (this.wakeWord() || 'hey desk').trim().toLowerCase();
+      const lower = cleaned.toLowerCase();
+      if (this.wakeArmed()) {
+        this.wakeArmed.set(false);
+        this.clearWakeArmedTimer();
+      } else if (lower.startsWith(wake)) {
+        const remainder = cleaned.slice(wake.length).replace(/^[\s,.:;!?-]+/, '').trim();
+        if (!remainder) {
+          this.wakeArmed.set(true);
+          this.interimTranscript.set(`Awake — listening for command...`);
+          this.clearWakeArmedTimer();
+          this.wakeArmedTimer = window.setTimeout(() => {
+            this.wakeArmed.set(false);
+            this.interimTranscript.set('');
+          }, 8000);
+          return;
+        }
+        cleaned = remainder;
+      } else {
+        // Ignore background speech when wake word is required and not heard
+        return;
+      }
+    }
+
     // Deduplicate accidental double-dispatch between silence timer and Chrome isFinal
     const now = Date.now();
     if (
@@ -185,7 +332,7 @@ export class VoiceInputService {
     this.lastSubmitted = cleaned;
     this.lastSubmittedAt = now;
     // Flush Chrome's recognition buffer immediately so the next spoken phrase starts fresh
-    if (this.recognition && this.continuousEnabled) {
+    if (this.recognition && this.continuousEnabled && !this.pushToTalk()) {
       try {
         this.recognition.abort ? this.recognition.abort() : this.recognition.stop();
       } catch {
@@ -193,6 +340,13 @@ export class VoiceInputService {
       }
     }
     this.onFinalHandler?.(cleaned);
+  }
+
+  private clearWakeArmedTimer(): void {
+    if (this.wakeArmedTimer !== null) {
+      clearTimeout(this.wakeArmedTimer);
+      this.wakeArmedTimer = null;
+    }
   }
 
   private isShortCompleteCommand(text: string): boolean {
@@ -309,6 +463,9 @@ export class VoiceInputService {
     this.continuousEnabled = false;
     this.clearRestartTimer();
     this.clearSilenceSubmitTimer();
+    this.clearWakeArmedTimer();
+    this.wakeArmed.set(false);
+    this.pttActive.set(false);
     this.latestInterim = '';
     if (this.recognition) {
       this.recognition.stop();

@@ -25,11 +25,21 @@ from app.agent.llm.base import (
     TransientLLMError,
 )
 from app.agent.prompts import build_system_prompt
+from app.agent.routines import Routine
 from app.executors import windows_actions
-from app.executors.base import Executor
-from app.safety import AuditLogger, SafetyPolicy
+from app.executors.base import Executor, IndexedElement, ScreenshotResult
+from app.safety import AuditLogger, SafetyPolicy, classify_undo, is_local_only_app, mask_image_regions
 
 logger = logging.getLogger(__name__)
+
+# Actions that are expected to change the active foreground window during a batch.
+WINDOW_CHANGING_ACTIONS = {
+    "open_url",
+    "launch_app",
+    "focus_window",
+    "minimize_window",
+    "maximize_window",
+}
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -70,6 +80,10 @@ class StepRecord:
     thumbnail: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    duration_ms: float = 0.0
+    target_control_name: str = ""
+    target_control_type: str = ""
+    undo: dict[str, Any] = field(default_factory=lambda: {"undoable": False, "label": "Not undoable"})
 
 
 @dataclass
@@ -125,6 +139,10 @@ class TaskState:
                     "thumbnail": s.thumbnail,
                     "input_tokens": s.input_tokens,
                     "output_tokens": s.output_tokens,
+                    "duration_ms": round(s.duration_ms, 1),
+                    "target_control_name": s.target_control_name,
+                    "target_control_type": s.target_control_type,
+                    "undo": s.undo,
                 }
                 for s in self.steps
             ],
@@ -160,6 +178,9 @@ class AgentLoop:
         confirmation_timeout: float = 120.0,
         event_callback: EventCallback | None = None,
         training_recorder: Any | None = None,
+        privacy_mask_passwords: bool = True,
+        local_only_apps: list[str] | None = None,
+        local_provider_factory: Callable[[], LLMProvider] | None = None,
     ) -> None:
         self.executor = executor
         self.provider = provider
@@ -173,6 +194,10 @@ class AgentLoop:
         self.confirmation_timeout = confirmation_timeout
         self._event_callback = event_callback
         self._training_recorder = training_recorder
+        self.privacy_mask_passwords = privacy_mask_passwords
+        self.local_only_apps = list(local_only_apps or [])
+        self._local_provider_factory = local_provider_factory
+        self._local_provider_instance: LLMProvider | None = None
 
         self._stop_event = asyncio.Event()
         self._confirm_event = asyncio.Event()
@@ -210,18 +235,20 @@ class AgentLoop:
     async def _call_llm_with_retry(
         self,
         *,
+        provider: LLMProvider | None = None,
         system_prompt: str,
         task: str,
         screenshot_bytes: bytes,
         history: list[HistoryItem],
     ) -> AgentTurn:
         """Call the LLM provider with exponential backoff on rate limits / transient errors."""
+        active_provider = provider or self.provider
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             if self._stop_event.is_set():
                 raise asyncio.CancelledError("Task stopped by user")
             try:
-                return await self.provider.next_action(
+                return await active_provider.next_action(
                     system_prompt=system_prompt,
                     task=task,
                     latest_screenshot=screenshot_bytes,
@@ -338,6 +365,8 @@ class AgentLoop:
             return await asyncio.to_thread(windows_actions.open_url, str(args["url"]))
 
         if action_name == "launch_app":
+            if self.executor.name == "android":
+                return await asyncio.to_thread(self.executor.launch_app, str(args["app_name"]))
             return await asyncio.to_thread(windows_actions.launch_app, str(args["app_name"]))
 
         if action_name == "focus_window":
@@ -356,6 +385,220 @@ class AgentLoop:
             )
 
         raise ValueError(f"Unknown action tool '{action_name}'.")
+
+    async def _mask_screenshot_if_needed(self, shot: ScreenshotResult) -> ScreenshotResult:
+        if not self.privacy_mask_passwords:
+            return shot
+        try:
+            regions = await asyncio.to_thread(self.executor.get_password_regions)
+        except Exception:
+            regions = []
+        if not regions:
+            return shot
+        origin_x, origin_y = 0, 0
+        geo = getattr(self.executor, "geometry", None)
+        if isinstance(geo, tuple) and len(geo) == 4:
+            origin_x, origin_y = int(geo[0]), int(geo[1])
+        masked = await asyncio.to_thread(
+            mask_image_regions,
+            shot.image_bytes,
+            regions,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            raw_width=shot.raw_width,
+            raw_height=shot.raw_height,
+        )
+        return ScreenshotResult(
+            image_bytes=masked,
+            width=shot.width,
+            height=shot.height,
+            raw_width=shot.raw_width,
+            raw_height=shot.raw_height,
+        )
+
+    def _select_provider_for_window(self, active_window: str) -> LLMProvider:
+        if not is_local_only_app(active_window, self.local_only_apps):
+            return self.provider
+        if self.provider.provider_name == "local_hf":
+            return self.provider
+        if self._local_provider_factory is not None:
+            if self._local_provider_instance is None:
+                self._local_provider_instance = self._local_provider_factory()
+            return self._local_provider_instance
+        raise LLMError(
+            f"Privacy mode blocked cloud call: window '{active_window}' is configured as local-only "
+            "and no local_hf model is configured."
+        )
+
+    async def _verify_routine_target(self, step_action: str, step_args: dict[str, Any], target_name: str) -> tuple[bool, Any]:
+        """Verify that a saved routine step's target control is still present on screen."""
+        if not target_name:
+            return True, None
+        target_low = target_name.strip().lower()
+        if step_action == "click_element":
+            try:
+                els = await asyncio.to_thread(self.executor.list_elements)
+            except Exception:
+                return False, None
+            for el in els:
+                if el.name.strip().lower() == target_low:
+                    return True, el
+            return False, None
+        if step_action in {"click", "double_click"} and "x" in step_args and "y" in step_args:
+            try:
+                ctrl = await asyncio.to_thread(
+                    self.executor.inspect_control, int(step_args["x"]), int(step_args["y"])
+                )
+            except Exception:
+                return False, None
+            if ctrl and ctrl.name.strip().lower() == target_low:
+                return True, ctrl
+            return False, None
+        return True, None
+
+    async def run_routine(self, state: TaskState, routine: Routine) -> TaskState:
+        """Replay a saved routine without LLM calls; fall back to LLM if a target is missing."""
+        state.status = "running"
+        await self._emit("transcript", state.task_id, text=f"Routine: {routine.name}")
+        for idx, rstep in enumerate(routine.steps, start=1):
+            if self._stop_event.is_set():
+                state.status = "stopped"
+                state.summary = "Stopped by user."
+                break
+            step_t0 = time.monotonic()
+            await self._emit("step_started", state.task_id, step=idx)
+            active_window = await asyncio.to_thread(self.executor.get_active_window_title)
+
+            ok, matched = await self._verify_routine_target(
+                rstep.action, rstep.args, rstep.target_control_name
+            )
+            if not ok:
+                fallback_msg = (
+                    f"Routine target '{rstep.target_control_name}' missing at step {idx}; "
+                    "falling back to AI model."
+                )
+                logger.info(fallback_msg)
+                await self._emit("error", state.task_id, message=fallback_msg)
+                return await self.run(state)
+
+            eval_action = rstep.action
+            eval_args = dict(rstep.args)
+            target_control = None
+            if rstep.action == "click_element" and isinstance(matched, IndexedElement):
+                eval_action = "double_click" if eval_args.get("double") else "click"
+                eval_args = {
+                    "x": matched.center_x,
+                    "y": matched.center_y,
+                    "button": str(eval_args.get("button", "left")),
+                    "element_id": matched.id,
+                    "element_name": matched.name,
+                }
+                src = "uiautomator" if self.executor.name == "android" else "uia"
+                target_control = matched.to_control_info(source=src)
+            elif matched is not None:
+                target_control = matched
+            elif rstep.action in {"click", "double_click"} and "x" in eval_args and "y" in eval_args:
+                try:
+                    target_control = await asyncio.to_thread(
+                        self.executor.inspect_control, int(eval_args["x"]), int(eval_args["y"])
+                    )
+                except Exception:
+                    target_control = None
+
+            decision = self.policy.evaluate(
+                eval_action,
+                eval_args,
+                active_window=active_window,
+                reason=rstep.reason,
+                confirmed=False,
+                target_control=target_control,
+            )
+            step_status = "ok"
+            result_text = ""
+            if decision.blocked:
+                result_text = f"BLOCKED: {decision.reason}"
+                step_status = "blocked"
+            else:
+                approved = True
+                if decision.requires_confirmation:
+                    approved = await self._wait_for_confirmation(
+                        state, idx, rstep.action, rstep.args, decision.reason, decision.category
+                    )
+                    if self._stop_event.is_set():
+                        state.status = "stopped"
+                        state.summary = "Stopped by user."
+                        break
+                    if not approved:
+                        result_text = f"DENIED by user: {decision.reason}"
+                        step_status = "denied"
+                if approved:
+                    try:
+                        result_text = await self._execute_tool(eval_action, eval_args)
+                    except Exception as exc:
+                        result_text = f"Routine step failed: {exc}"
+                        step_status = "error"
+
+            step_ms = round((time.monotonic() - step_t0) * 1000.0, 1)
+            undo_info = classify_undo(
+                eval_action, eval_args, executor_name=self.executor.name, active_window=active_window
+            )
+            self.audit_logger.record(
+                source="routine",
+                executor=self.executor.name,
+                task_id=state.task_id,
+                action=rstep.action,
+                params=rstep.args,
+                active_window=active_window,
+                decision=decision,
+                status=step_status,
+                extra={"routine": routine.name, "duration_ms": step_ms},
+            )
+            state.steps.append(
+                StepRecord(
+                    step=idx,
+                    timestamp=_utc_now(),
+                    action=rstep.action,
+                    args=rstep.args,
+                    reason=rstep.reason,
+                    result=result_text,
+                    status=step_status,
+                    duration_ms=step_ms,
+                    target_control_name=rstep.target_control_name,
+                    target_control_type=rstep.target_control_type,
+                    undo=undo_info,
+                )
+            )
+            await self._emit(
+                "action",
+                state.task_id,
+                step=idx,
+                action=rstep.action,
+                args=rstep.args,
+                reason=rstep.reason,
+                result=result_text,
+                status=step_status,
+                duration_ms=step_ms,
+                undo=undo_info,
+                token_usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            )
+            if step_status != "ok":
+                state.status = "failed" if step_status == "error" else "stopped"
+                state.summary = result_text
+                break
+        else:
+            state.status = "completed"
+            state.summary = f"Routine '{routine.name}' completed ({len(routine.steps)} step(s), 0 LLM tokens)."
+
+        state.finished_at = _utc_now()
+        await self._emit(
+            "done",
+            state.task_id,
+            status=state.status,
+            summary=state.summary,
+            steps=len(state.steps),
+            token_usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        )
+        return state
 
     async def _try_fast_path(self, state: TaskState) -> bool:
         """Execute simple, safe Windows commands instantly (0 LLM calls).
@@ -389,9 +632,11 @@ class AgentLoop:
                 return False
 
             await self._emit("step_started", state.task_id, step=idx)
+            step_t0 = time.monotonic()
             try:
                 res = await self._execute_tool(fs.action, fs.args)
                 status = "ok"
+                step_ms = round((time.monotonic() - step_t0) * 1000.0, 1)
                 self.audit_logger.record(
                     source="agent_fast_path",
                     executor=self.executor.name,
@@ -401,6 +646,7 @@ class AgentLoop:
                     active_window=active_window,
                     decision=decision,
                     status="ok",
+                    extra={"duration_ms": step_ms, "input_tokens": 0, "output_tokens": 0},
                 )
             except Exception as exc:
                 # On fast-path lookup miss (e.g., window not found), fall back to LLM loop
@@ -408,6 +654,9 @@ class AgentLoop:
                 return False
 
             results.append(res)
+            undo_info = classify_undo(
+                fs.action, fs.args, executor_name=self.executor.name, active_window=active_window
+            )
             rec = StepRecord(
                 step=idx,
                 timestamp=_utc_now(),
@@ -416,6 +665,8 @@ class AgentLoop:
                 reason=fs.reason,
                 result=res,
                 status=status,
+                duration_ms=step_ms,
+                undo=undo_info,
             )
             state.steps.append(rec)
             await self._emit(
@@ -427,6 +678,8 @@ class AgentLoop:
                 reason=fs.reason,
                 result=res,
                 status=status,
+                duration_ms=step_ms,
+                undo=undo_info,
                 token_usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             )
 
@@ -447,7 +700,8 @@ class AgentLoop:
             if await self._try_fast_path(state):
                 return state
 
-            for step_num in range(1, self.max_steps + 1):
+            step_num = 1
+            while step_num <= self.max_steps:
                 if self._stop_event.is_set():
                     state.status = "stopped"
                     state.summary = "Stopped by user."
@@ -460,10 +714,12 @@ class AgentLoop:
                     await self._emit("error", state.task_id, message=state.summary)
                     break
 
+                turn_t0 = time.monotonic()
                 await self._emit("step_started", state.task_id, step=step_num)
 
-                # 1. Capture screenshot
-                shot = await asyncio.to_thread(self.executor.screenshot)
+                # 1. Capture screenshot (with password-field redaction!) + numbered controls list
+                raw_shot = await asyncio.to_thread(self.executor.screenshot)
+                shot = await self._mask_screenshot_if_needed(raw_shot)
                 thumb = await asyncio.to_thread(make_thumbnail_data_url, shot.image_bytes)
                 await self._emit(
                     "screenshot",
@@ -474,15 +730,26 @@ class AgentLoop:
                     thumbnail=thumb,
                 )
 
-                # 2. Think (ask LLM provider for next tool call, with active window context)
+                try:
+                    elements = await asyncio.to_thread(self.executor.list_elements)
+                except Exception:
+                    logger.debug("Element listing failed", exc_info=True)
+                    elements = []
+                element_map: dict[int, IndexedElement] = {el.id: el for el in elements}
+                elements_text = "\n".join(el.format_line() for el in elements)
+
+                # 2. Think (respect local-only privacy routing per active window!)
                 current_window = await asyncio.to_thread(self.executor.get_active_window_title)
+                step_provider = self._select_provider_for_window(current_window)
                 system_prompt = build_system_prompt(
                     self.executor.name,
                     shot.width,
                     shot.height,
                     active_window=current_window,
+                    elements_text=elements_text,
                 )
                 turn = await self._call_llm_with_retry(
+                    provider=step_provider,
                     system_prompt=system_prompt,
                     task=state.task_text,
                     screenshot_bytes=shot.image_bytes,
@@ -495,11 +762,13 @@ class AgentLoop:
                     state.summary = "Stopped by user."
                     break
 
+                batch = turn.all_tool_calls
                 # Handle invalid model output gracefully
-                if turn.raw_error or turn.tool_call is None:
+                if turn.raw_error or not batch:
                     err_msg = turn.raw_error or (
                         "Model returned text without calling an action tool."
                     )
+                    step_ms = round((time.monotonic() - turn_t0) * 1000.0, 1)
                     rec = StepRecord(
                         step=step_num,
                         timestamp=_utc_now(),
@@ -510,6 +779,7 @@ class AgentLoop:
                         thumbnail=thumb,
                         input_tokens=turn.usage.input_tokens,
                         output_tokens=turn.usage.output_tokens,
+                        duration_ms=step_ms,
                     )
                     state.steps.append(rec)
                     history.append(
@@ -532,59 +802,241 @@ class AgentLoop:
                         reason=err_msg,
                         result=err_msg,
                         status="error",
+                        duration_ms=step_ms,
                     )
+                    step_num += 1
                     continue
 
-                tool_name = turn.tool_call.name.strip().lower()
-                args = dict(turn.tool_call.arguments)
-                reason = str(args.get("reason", "") or args.get("summary", ""))
+                # 3. Execute single action or safe multi-action batch
+                batch_start_window = current_window
+                allow_window_change = False
+                stop_task = False
 
-                # 3. Done tool ends the loop
-                if tool_name == "done":
-                    success = bool(args.get("success", True))
-                    summary = str(args.get("summary", "") or turn.text or "Task finished.")
-                    rec = StepRecord(
-                        step=step_num,
-                        timestamp=_utc_now(),
-                        action="done",
-                        args=args,
-                        reason=reason,
-                        assistant_text=turn.text,
-                        result=summary,
-                        status="ok" if success else "error",
-                        thumbnail=thumb,
-                        input_tokens=turn.usage.input_tokens,
-                        output_tokens=turn.usage.output_tokens,
-                    )
-                    state.steps.append(rec)
-                    state.status = "completed" if success else "failed"
-                    state.summary = summary
-                    self.audit_logger.record(
-                        source="agent",
-                        executor=self.executor.name,
-                        task_id=state.task_id,
-                        action="done",
-                        params=args,
-                        status="ok" if success else "failed",
-                    )
-                    break
+                for batch_idx, tc in enumerate(batch):
+                    if step_num > self.max_steps:
+                        break
+                    if self._stop_event.is_set():
+                        state.status = "stopped"
+                        state.summary = "Stopped by user."
+                        stop_task = True
+                        break
 
-                # 4. Safety policy check
-                active_window = await asyncio.to_thread(self.executor.get_active_window_title)
-                decision = self.policy.evaluate(
-                    tool_name,
-                    args,
-                    active_window=active_window,
-                    reason=reason,
-                    confirmed=False,
-                )
+                    item_t0 = turn_t0 if batch_idx == 0 else time.monotonic()
+                    item_in_tokens = turn.usage.input_tokens if batch_idx == 0 else 0
+                    item_out_tokens = turn.usage.output_tokens if batch_idx == 0 else 0
+                    tool_name = tc.name.strip().lower()
+                    args = dict(tc.arguments)
+                    reason = str(args.get("reason", "") or args.get("summary", ""))
 
-                result_text = ""
-                step_status = "ok"
+                    # Done tool ends the loop immediately
+                    if tool_name == "done":
+                        success = bool(args.get("success", True))
+                        summary = str(args.get("summary", "") or turn.text or "Task finished.")
+                        step_ms = round((time.monotonic() - item_t0) * 1000.0, 1)
+                        rec = StepRecord(
+                            step=step_num,
+                            timestamp=_utc_now(),
+                            action="done",
+                            args=args,
+                            reason=reason,
+                            assistant_text=turn.text,
+                            result=summary,
+                            status="ok" if success else "error",
+                            thumbnail=thumb,
+                            input_tokens=item_in_tokens,
+                            output_tokens=item_out_tokens,
+                            duration_ms=step_ms,
+                        )
+                        state.steps.append(rec)
+                        state.status = "completed" if success else "failed"
+                        state.summary = summary
+                        self.audit_logger.record(
+                            source="agent",
+                            executor=self.executor.name,
+                            task_id=state.task_id,
+                            action="done",
+                            params=args,
+                            status="ok" if success else "failed",
+                            extra={
+                                "duration_ms": step_ms,
+                                "input_tokens": item_in_tokens,
+                                "output_tokens": item_out_tokens,
+                            },
+                        )
+                        stop_task = True
+                        break
 
-                if decision.blocked:
-                    result_text = f"BLOCKED: {decision.reason}"
-                    step_status = "blocked"
+                    # Check active window before each action in the batch
+                    active_window = await asyncio.to_thread(self.executor.get_active_window_title)
+                    if (
+                        batch_idx > 0
+                        and not allow_window_change
+                        and batch_start_window
+                        and active_window
+                        and active_window != batch_start_window
+                    ):
+                        abort_msg = (
+                            f"Batch aborted: active window changed unexpectedly from "
+                            f"'{batch_start_window}' to '{active_window}'."
+                        )
+                        step_ms = round((time.monotonic() - item_t0) * 1000.0, 1)
+                        rec = StepRecord(
+                            step=step_num,
+                            timestamp=_utc_now(),
+                            action=tool_name,
+                            args=args,
+                            reason=reason,
+                            assistant_text=turn.text if batch_idx == 0 else "",
+                            result=abort_msg,
+                            status="aborted",
+                            thumbnail=thumb if batch_idx == 0 else "",
+                            input_tokens=item_in_tokens,
+                            output_tokens=item_out_tokens,
+                            duration_ms=step_ms,
+                        )
+                        state.steps.append(rec)
+                        history.append(
+                            HistoryItem(
+                                step=step_num,
+                                action_name=tool_name,
+                                action_args=args,
+                                result_text=abort_msg,
+                                assistant_text=turn.text if batch_idx == 0 else "",
+                                screenshot_bytes=shot.image_bytes if batch_idx == 0 else None,
+                            )
+                        )
+                        trim_history_screenshots(history, self.history_screenshots)
+                        self.audit_logger.record(
+                            source="agent",
+                            executor=self.executor.name,
+                            task_id=state.task_id,
+                            action=tool_name,
+                            params=args,
+                            active_window=active_window,
+                            status="aborted",
+                            extra={
+                                "duration_ms": step_ms,
+                                "input_tokens": item_in_tokens,
+                                "output_tokens": item_out_tokens,
+                            },
+                        )
+                        await self._emit(
+                            "action",
+                            state.task_id,
+                            step=step_num,
+                            action=tool_name,
+                            args=args,
+                            reason=abort_msg,
+                            result=abort_msg,
+                            status="aborted",
+                            duration_ms=step_ms,
+                            token_usage={
+                                "input_tokens": state.total_usage.input_tokens,
+                                "output_tokens": state.total_usage.output_tokens,
+                                "total_tokens": state.total_usage.total_tokens,
+                            },
+                        )
+                        step_num += 1
+                        break
+
+                    # Resolve click_element(id) to real control metadata and coordinates
+                    eval_action = tool_name
+                    eval_args = args
+                    target_control = None
+                    missing_element_msg = ""
+                    if tool_name == "click_element":
+                        try:
+                            el_id = int(args.get("id", -1))
+                        except (TypeError, ValueError):
+                            el_id = -1
+                        el = element_map.get(el_id)
+                        if el is None:
+                            missing_element_msg = (
+                                f"Unknown element id '{args.get('id')}'. "
+                                "Pick an id from the current list or use click(x, y)."
+                            )
+                        else:
+                            is_double = bool(args.get("double", False))
+                            button = str(args.get("button", "left"))
+                            eval_action = "double_click" if is_double else "click"
+                            eval_args = {
+                                "x": el.center_x,
+                                "y": el.center_y,
+                                "button": button,
+                                "element_id": el.id,
+                                "element_name": el.name,
+                                "reason": reason,
+                            }
+                            src = "uiautomator" if self.executor.name == "android" else "uia"
+                            target_control = el.to_control_info(source=src)
+                    elif tool_name in {"click", "double_click"} and "x" in args and "y" in args:
+                        try:
+                            target_control = await asyncio.to_thread(
+                                self.executor.inspect_control, int(args["x"]), int(args["y"])
+                            )
+                        except Exception:
+                            target_control = None
+                    elif tool_name in {"press_key", "type_text"}:
+                        try:
+                            target_control = await asyncio.to_thread(self.executor.inspect_control)
+                        except Exception:
+                            target_control = None
+
+                    result_text = ""
+                    step_status = "ok"
+                    decision = None
+
+                    if missing_element_msg:
+                        result_text = missing_element_msg
+                        step_status = "error"
+                    else:
+                        decision = self.policy.evaluate(
+                            eval_action,
+                            eval_args,
+                            active_window=active_window,
+                            reason=reason,
+                            confirmed=False,
+                            target_control=target_control,
+                        )
+                        if decision.blocked:
+                            result_text = f"BLOCKED: {decision.reason}"
+                            step_status = "blocked"
+                        else:
+                            approved = True
+                            if decision.requires_confirmation:
+                                approved = await self._wait_for_confirmation(
+                                    state,
+                                    step_num,
+                                    tool_name,
+                                    args,
+                                    decision.reason,
+                                    decision.category,
+                                )
+                                if self._stop_event.is_set():
+                                    state.status = "stopped"
+                                    state.summary = "Stopped by user."
+                                    stop_task = True
+                                    break
+                                if not approved:
+                                    result_text = f"DENIED by user: {decision.reason}"
+                                    step_status = "denied"
+
+                            if approved:
+                                try:
+                                    result_text = await self._execute_tool(eval_action, eval_args)
+                                    if tool_name == "click_element" and target_control is not None:
+                                        result_text = (
+                                            f"Clicked element [{eval_args['element_id']}] "
+                                            f"'{target_control.name}' at ({eval_args['x']}, {eval_args['y']})."
+                                        )
+                                except (KeyError, ValueError, TypeError) as exc:
+                                    result_text = f"Invalid action arguments: {exc}"
+                                    step_status = "error"
+                                except Exception as exc:
+                                    result_text = f"Action failed: {exc}"
+                                    step_status = "error"
+
+                    step_ms = round((time.monotonic() - item_t0) * 1000.0, 1)
                     self.audit_logger.record(
                         source="agent",
                         executor=self.executor.name,
@@ -593,146 +1045,114 @@ class AgentLoop:
                         params=args,
                         active_window=active_window,
                         decision=decision,
-                        status="blocked",
+                        status=step_status,
+                        error=result_text if step_status == "error" else "",
+                        extra={
+                            "duration_ms": step_ms,
+                            "input_tokens": item_in_tokens,
+                            "output_tokens": item_out_tokens,
+                            "batch_index": batch_idx,
+                            "batch_size": len(batch),
+                        },
                     )
-                else:
-                    approved = True
-                    if decision.requires_confirmation:
-                        approved = await self._wait_for_confirmation(
-                            state,
-                            step_num,
-                            tool_name,
-                            args,
-                            decision.reason,
-                            decision.category,
-                        )
-                        if self._stop_event.is_set():
-                            state.status = "stopped"
-                            state.summary = "Stopped by user."
-                            break
-                        if not approved:
-                            result_text = f"DENIED by user: {decision.reason}"
-                            step_status = "denied"
-                            self.audit_logger.record(
-                                source="agent",
-                                executor=self.executor.name,
-                                task_id=state.task_id,
-                                action=tool_name,
-                                params=args,
-                                active_window=active_window,
-                                decision=decision,
-                                status="denied",
-                            )
 
-                    if approved:
+                    # Record step & rolling history
+                    undo_info = classify_undo(
+                        eval_action,
+                        eval_args,
+                        executor_name=self.executor.name,
+                        active_window=active_window,
+                    )
+                    rec = StepRecord(
+                        step=step_num,
+                        timestamp=_utc_now(),
+                        action=tool_name,
+                        args=args,
+                        reason=reason,
+                        assistant_text=turn.text if batch_idx == 0 else "",
+                        result=result_text,
+                        status=step_status,
+                        thumbnail=thumb if batch_idx == 0 else "",
+                        input_tokens=item_in_tokens,
+                        output_tokens=item_out_tokens,
+                        duration_ms=step_ms,
+                        target_control_name=target_control.name if target_control else "",
+                        target_control_type=target_control.control_type if target_control else "",
+                        undo=undo_info,
+                    )
+                    state.steps.append(rec)
+                    if self._training_recorder is not None:
                         try:
-                            result_text = await self._execute_tool(tool_name, args)
-                            self.audit_logger.record(
-                                source="agent",
-                                executor=self.executor.name,
+                            hist_summary = [
+                                {"step": h.step, "action": h.action_name, "args": h.action_args, "result": h.result_text}
+                                for h in history
+                            ]
+                            await asyncio.to_thread(
+                                self._training_recorder.record_step,
                                 task_id=state.task_id,
-                                action=tool_name,
-                                params=args,
-                                active_window=active_window,
-                                decision=decision,
-                                status="ok",
-                            )
-                        except (KeyError, ValueError, TypeError) as exc:
-                            result_text = f"Invalid action arguments: {exc}"
-                            step_status = "error"
-                            self.audit_logger.record(
-                                source="agent",
+                                task_text=state.task_text,
                                 executor=self.executor.name,
-                                task_id=state.task_id,
-                                action=tool_name,
-                                params=args,
+                                step=step_num,
+                                screenshot_bytes=shot.image_bytes,
+                                width=shot.width,
+                                height=shot.height,
                                 active_window=active_window,
-                                decision=decision,
-                                status="error",
-                                error=str(exc),
+                                history_summary=hist_summary,
+                                action_name=tool_name,
+                                action_args=args,
+                                result_text=result_text,
+                                status=step_status,
                             )
-                        except Exception as exc:
-                            result_text = f"Action failed: {exc}"
-                            step_status = "error"
-                            self.audit_logger.record(
-                                source="agent",
-                                executor=self.executor.name,
-                                task_id=state.task_id,
-                                action=tool_name,
-                                params=args,
-                                active_window=active_window,
-                                decision=decision,
-                                status="error",
-                                error=str(exc),
-                            )
-
-                # Record step & rolling history
-                rec = StepRecord(
-                    step=step_num,
-                    timestamp=_utc_now(),
-                    action=tool_name,
-                    args=args,
-                    reason=reason,
-                    assistant_text=turn.text,
-                    result=result_text,
-                    status=step_status,
-                    thumbnail=thumb,
-                    input_tokens=turn.usage.input_tokens,
-                    output_tokens=turn.usage.output_tokens,
-                )
-                state.steps.append(rec)
-                if self._training_recorder is not None:
-                    try:
-                        hist_summary = [
-                            {"step": h.step, "action": h.action_name, "args": h.action_args, "result": h.result_text}
-                            for h in history
-                        ]
-                        await asyncio.to_thread(
-                            self._training_recorder.record_step,
-                            task_id=state.task_id,
-                            task_text=state.task_text,
-                            executor=self.executor.name,
+                        except Exception:
+                            logger.debug("Opt-in training step recording failed", exc_info=True)
+                    history.append(
+                        HistoryItem(
                             step=step_num,
-                            screenshot_bytes=shot.image_bytes,
-                            width=shot.width,
-                            height=shot.height,
-                            active_window=active_window,
-                            history_summary=hist_summary,
                             action_name=tool_name,
                             action_args=args,
                             result_text=result_text,
-                            status=step_status,
+                            assistant_text=turn.text if batch_idx == 0 else "",
+                            screenshot_bytes=shot.image_bytes if batch_idx == 0 else None,
                         )
-                    except Exception:
-                        logger.debug("Opt-in training step recording failed", exc_info=True)
-                history.append(
-                    HistoryItem(
-                        step=step_num,
-                        action_name=tool_name,
-                        action_args=args,
-                        result_text=result_text,
-                        assistant_text=turn.text,
-                        screenshot_bytes=shot.image_bytes,
                     )
-                )
-                trim_history_screenshots(history, self.history_screenshots)
+                    trim_history_screenshots(history, self.history_screenshots)
 
-                await self._emit(
-                    "action",
-                    state.task_id,
-                    step=step_num,
-                    action=tool_name,
-                    args=args,
-                    reason=reason,
-                    assistant_text=turn.text,
-                    result=result_text,
-                    status=step_status,
-                    token_usage={
-                        "input_tokens": state.total_usage.input_tokens,
-                        "output_tokens": state.total_usage.output_tokens,
-                        "total_tokens": state.total_usage.total_tokens,
-                    },
-                )
+                    await self._emit(
+                        "action",
+                        state.task_id,
+                        step=step_num,
+                        action=tool_name,
+                        args=args,
+                        reason=reason,
+                        assistant_text=turn.text if batch_idx == 0 else "",
+                        result=result_text,
+                        status=step_status,
+                        duration_ms=step_ms,
+                        undo=undo_info,
+                        step_tokens={
+                            "input_tokens": item_in_tokens,
+                            "output_tokens": item_out_tokens,
+                            "total_tokens": item_in_tokens + item_out_tokens,
+                        },
+                        token_usage={
+                            "input_tokens": state.total_usage.input_tokens,
+                            "output_tokens": state.total_usage.output_tokens,
+                            "total_tokens": state.total_usage.total_tokens,
+                        },
+                    )
+
+                    step_num += 1
+                    allow_window_change = tool_name in WINDOW_CHANGING_ACTIONS
+                    if allow_window_change:
+                        batch_start_window = await asyncio.to_thread(
+                            self.executor.get_active_window_title
+                        )
+                    if step_status != "ok":
+                        # Stop batch on block/deny/error so the model re-observes the screen
+                        break
+
+                if stop_task:
+                    break
             else:
                 if state.status == "running":
                     state.status = "stopped"

@@ -24,6 +24,45 @@ class ScreenshotResult:
     raw_height: int
 
 
+@dataclass(frozen=True)
+class ControlInfo:
+    """Metadata describing the real UI control under a click point or keyboard focus."""
+
+    name: str = ""
+    control_type: str = ""
+    source: str = ""  # e.g. "uia", "uiautomator"
+    bounds: tuple[int, int, int, int] | None = None  # (x1, y1, x2, y2) in raw pixels
+
+    @property
+    def is_identified(self) -> bool:
+        """True if at least a non-empty name or control type was detected."""
+        return bool(self.name.strip() or self.control_type.strip())
+
+
+@dataclass(frozen=True)
+class IndexedElement:
+    """Interactive on-screen control indexed for `click_element(id)`."""
+
+    id: int
+    name: str
+    control_type: str
+    center_x: int  # In screenshot coordinate space
+    center_y: int  # In screenshot coordinate space
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    def to_control_info(self, source: str = "") -> ControlInfo:
+        return ControlInfo(
+            name=self.name,
+            control_type=self.control_type,
+            source=source,
+            bounds=self.bounds,
+        )
+
+    def format_line(self) -> str:
+        label = self.name or "(unnamed)"
+        return f"[{self.id}] {self.control_type or 'Control'} \"{label}\" ({self.center_x}, {self.center_y})"
+
+
 class Executor(ABC):
     """Contract for executing GUI actions on a target OS or device."""
 
@@ -79,3 +118,27 @@ class Executor(ABC):
         """Return the active window/app title for safety blocklist checks."""
         return ""
 
+    def inspect_control(
+        self, x: int | None = None, y: int | None = None
+    ) -> ControlInfo | None:
+        """Inspect the real UI control at `(x, y)` (screenshot coords) or keyboard focus.
+
+        Subclasses implement this via Windows UI Automation or Android `uiautomator dump`.
+        Returns `None` when the element cannot be identified.
+        """
+        return None
+
+    def list_elements(self, max_elements: int = 40) -> list[IndexedElement]:
+        """Return a numbered list of interactive on-screen elements for `click_element(id)`.
+
+        Coordinates are in the same screenshot coordinate space used by `click()`.
+        """
+        return []
+
+    def get_password_regions(self) -> list[tuple[int, int, int, int]]:
+        """Return physical-screen `(x1, y1, x2, y2)` rects for visible password fields."""
+        return []
+
+    def launch_app(self, app_name: str) -> str:
+        """Optional native app launcher (implemented by AndroidAdbExecutor)."""
+        raise NotImplementedError(f"{self.name} executor does not implement launch_app directly.")

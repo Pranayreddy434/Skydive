@@ -85,6 +85,7 @@ def _build_test_app(tmp_path: Path):
         VOICEDESK_LLM_MODEL="test-model",
         VOICEDESK_OPENROUTER_MODEL="",
         OPENROUTER_API_KEY="sk-or-test-key",
+        VOICEDESK_AUTH_TOKEN="test-auth-token-1234567890",
     )
     return create_app(
         settings,
@@ -96,20 +97,25 @@ def _build_test_app(tmp_path: Path):
     )
 
 
+def _auth_headers(app) -> dict[str, str]:
+    return {"X-VoiceDesk-Token": app.state.auth_token}
+
+
 def test_health_and_settings(tmp_path: Path):
     app = _build_test_app(tmp_path)
+    headers = _auth_headers(app)
     with TestClient(app) as client:
         r = client.get("/health")
         assert r.status_code == 200
         assert r.json()["status"] == "ok"
 
-        s = client.get("/settings")
+        s = client.get("/settings", headers=headers)
         assert s.status_code == 200
         assert s.json()["llm_model"] == "test-model"
         # API keys must NEVER be returned in settings response
         assert "test-key" not in s.text
 
-        p = client.patch("/settings", json={"max_steps": 12, "executor": "android"})
+        p = client.patch("/settings", headers=headers, json={"max_steps": 12, "executor": "android"})
         assert p.status_code == 200
         assert p.json()["max_steps"] == 12
         assert p.json()["executor"] == "android"
@@ -117,12 +123,14 @@ def test_health_and_settings(tmp_path: Path):
 
 def test_post_task_completes_and_streams_ws_events(tmp_path: Path):
     app = _build_test_app(tmp_path)
+    headers = _auth_headers(app)
+    token = app.state.auth_token
     with TestClient(app) as client:
-        with client.websocket_connect("/ws") as ws:
+        with client.websocket_connect(f"/ws?token={token}") as ws:
             welcome = ws.receive_json()
             assert welcome["type"] == "connected"
 
-            resp = client.post("/tasks", json={"task": "open Calculator and compute 12*7"})
+            resp = client.post("/tasks", headers=headers, json={"task": "open Calculator and compute 12*7"})
             assert resp.status_code == 202
             task_id = resp.json()["task_id"]
 
@@ -141,7 +149,7 @@ def test_post_task_completes_and_streams_ws_events(tmp_path: Path):
 
         # Confirm GET /tasks/{id} returns full completed log
         for _ in range(10):
-            detail = client.get(f"/tasks/{task_id}")
+            detail = client.get(f"/tasks/{task_id}", headers=headers)
             if detail.json()["status"] == "completed":
                 break
             time.sleep(0.05)
@@ -153,16 +161,19 @@ def test_post_task_completes_and_streams_ws_events(tmp_path: Path):
 
 def test_stop_and_missing_task_endpoints(tmp_path: Path):
     app = _build_test_app(tmp_path)
+    headers = _auth_headers(app)
     with TestClient(app) as client:
-        assert client.get("/tasks/doesnotexist").status_code == 404
-        assert client.post("/tasks/doesnotexist/stop").status_code == 404
+        assert client.get("/tasks/doesnotexist", headers=headers).status_code == 404
+        assert client.post("/tasks/doesnotexist/stop", headers=headers).status_code == 404
 
 
 def test_transcribe_returns_503_when_unconfigured(tmp_path: Path):
     app = _build_test_app(tmp_path)
+    headers = _auth_headers(app)
     with TestClient(app) as client:
         resp = client.post(
             "/transcribe",
+            headers=headers,
             files={"file": ("clip.webm", b"fake-audio-bytes", "audio/webm")},
         )
         assert resp.status_code == 503
@@ -176,6 +187,7 @@ def test_switch_between_openrouter_and_local_hf_models(tmp_path: Path):
         VOICEDESK_OPENROUTER_MODEL="openai/gpt-4o-mini",
         VOICEDESK_LOCAL_MODEL_ID="showlab/ShowUI-2B",
         OPENROUTER_API_KEY="sk-or-secret-value",
+        VOICEDESK_AUTH_TOKEN="test-auth-token-9876543210",
     )
     app = create_app(
         settings,
@@ -185,18 +197,19 @@ def test_switch_between_openrouter_and_local_hf_models(tmp_path: Path):
         audit_logger=AuditLogger(tmp_path / "audit.jsonl"),
         enable_killswitch=False,
     )
+    headers = _auth_headers(app)
     with TestClient(app) as client:
-        s1 = client.get("/settings").json()
+        s1 = client.get("/settings", headers=headers).json()
         assert s1["llm_provider"] == "openrouter"
         assert s1["available_providers"] == ["openrouter", "local_hf"]
         assert s1["llm_model"] == "openai/gpt-4o-mini"
         assert s1["has_openrouter_key"] is True
         assert "sk-or-secret-value" not in str(s1)
 
-        s2 = client.patch("/settings", json={"llm_provider": "local_hf"}).json()
+        s2 = client.patch("/settings", headers=headers, json={"llm_provider": "local_hf"}).json()
         assert s2["llm_provider"] == "local_hf"
         assert s2["llm_model"] == "showlab/ShowUI-2B"
 
-        s3 = client.patch("/settings", json={"llm_provider": "openrouter"}).json()
+        s3 = client.patch("/settings", headers=headers, json={"llm_provider": "openrouter"}).json()
         assert s3["llm_provider"] == "openrouter"
         assert s3["llm_model"] == "openai/gpt-4o-mini"

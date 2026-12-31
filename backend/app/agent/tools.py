@@ -8,6 +8,24 @@ from typing import Any
 # Edit these schemas here to add, remove, or tune actions available to the agent.
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
+        "name": "click_element",
+        "description": "Click an interactive element from the numbered on-screen controls list by its `id`. Prefer this over raw (x, y) coordinates whenever the element is listed!",
+        "properties": {
+            "id": {"type": "integer", "description": "Numeric element ID from the on-screen controls list."},
+            "button": {
+                "type": "string",
+                "enum": ["left", "right", "middle"],
+                "description": "Mouse button (defaults to left).",
+            },
+            "double": {
+                "type": "boolean",
+                "description": "Set true to double-click the element (defaults to false).",
+            },
+            "reason": {"type": "string", "description": "Short explanation of why you are clicking this element."},
+        },
+        "required": ["id", "reason"],
+    },
+    {
         "name": "click",
         "description": "Click (or tap on Android) at (x, y) in screenshot coordinates.",
         "properties": {

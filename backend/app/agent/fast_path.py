@@ -42,11 +42,84 @@ _SITE_SHORTCUTS: dict[str, str] = {
     "linkedin": "https://www.linkedin.com",
 }
 
-# Never fast-path sensitive or compound visual commands
+# Multilingual app/site aliases (Telugu script + romanised, Hindi script + romanised)
+_LOCALIZED_TARGETS: dict[str, tuple[str, str]] = {
+    # Sites: ("url", target)
+    "యూట్యూబ్": ("url", "https://www.youtube.com"),
+    "youtube": ("url", "https://www.youtube.com"),
+    "यूट्यूब": ("url", "https://www.youtube.com"),
+    "గూగుల్": ("url", "https://www.google.com"),
+    "google": ("url", "https://www.google.com"),
+    "गूगल": ("url", "https://www.google.com"),
+    "జీమెయిల్": ("url", "https://mail.google.com"),
+    "जीमेल": ("url", "https://mail.google.com"),
+    "వాట్సాప్": ("url", "https://web.whatsapp.com"),
+    "व्हाट्सएप": ("url", "https://web.whatsapp.com"),
+    "గిట్‌హబ్": ("url", "https://github.com"),
+    "गिटहब": ("url", "https://github.com"),
+    "వికీపీడియా": ("url", "https://www.wikipedia.org"),
+    "विकिपीडिया": ("url", "https://www.wikipedia.org"),
+    # Apps: ("app", app_name)
+    "నోట్‌ప్యాడ్": ("app", "notepad"),
+    "నోట్ప్యాడ్": ("app", "notepad"),
+    "नोटपैड": ("app", "notepad"),
+    "కాలిక్యులేటర్": ("app", "calculator"),
+    "कैलकुलेटर": ("app", "calculator"),
+    "క్రోమ్": ("app", "chrome"),
+    "क्रोम": ("app", "chrome"),
+    "పెయింట్": ("app", "paint"),
+    "पेंट": ("app", "paint"),
+    "ఎడ్జ్": ("app", "edge"),
+    "एज": ("app", "edge"),
+    "సెట్టింగ్స్": ("app", "settings"),
+    "सेटिंग्स": ("app", "settings"),
+    "ఎక్స్‌ప్లోరర్": ("app", "explorer"),
+    "एक्सप्लोरर": ("app", "explorer"),
+    "ఫైల్ ఎక్స్‌ప్లోరర్": ("app", "explorer"),
+    "फाइल एक्सप्लोरर": ("app", "explorer"),
+}
+
+# Telugu & Hindi open/minimize/maximize/focus verbs (script + romanised)
+_OPEN_VERB_LOCAL = (
+    r"(?:తెరువు|తెరవండి|ఓపెన్\s+చేయండి|ఓపెన్\s+చేయి|ఓపెన్|ప్రారంభించు|"
+    r"teruvu|teravandi|open\s+cheyandi|open\s+chey|open\s+cheyi|"
+    r"खोलो|खोलें|खोलिए|ओपन\s+करो|ओपन\s+करें|चलाओ|"
+    r"kholo|kholein|kholiye|open\s+karo|open\s+kare|chalu\s+karo)"
+)
+_MINIMIZE_VERB_LOCAL = (
+    r"(?:మినిమైజ్\s+చేయండి|మినిమైజ్\s+చేయి|మినిమైజ్|చిన్నది\s+చేయి|"
+    r"minimize\s+cheyandi|minimize\s+chey|chinnadi\s+chey|"
+    r"मिनिमाइज\s+करो|मिनिमाइज\s+करें|मिनिमाइज|छोटा\s+करो|"
+    r"minimize\s+karo|minimize\s+kare|chhota\s+karo)"
+)
+_MAXIMIZE_VERB_LOCAL = (
+    r"(?:మ్యాక్సిమైజ్\s+చేయండి|మ్యాక్సిమైజ్\s+చేయి|మ్యాక్సిమైజ్|పెద్దది\s+చేయి|"
+    r"maximize\s+cheyandi|maximize\s+chey|peddadi\s+chey|"
+    r"मैक्सिमाइज\s+करो|मैक्सिमाइज\s+करें|मैक्सिमाइज|बड़ा\s+करो|"
+    r"maximize\s+karo|maximize\s+kare|bada\s+karo)"
+)
+_FOCUS_VERB_LOCAL = (
+    r"(?:చూపించు|కి\s+వెళ్ళు|ఫోకస్\s+చేయి|"
+    r"chupinchu|ki\s+vellu|focus\s+chey|switch\s+chey|"
+    r"दिखाओ|पर\s+जाओ|फोकस\s+करो|"
+    r"dikhao|par\s+jao|focus\s+karo|switch\s+karo)"
+)
+
+_LOCAL_OPEN_SUFFIX_RE = re.compile(rf"^(.+?)\s+{_OPEN_VERB_LOCAL}$", re.IGNORECASE)
+_LOCAL_OPEN_PREFIX_RE = re.compile(rf"^{_OPEN_VERB_LOCAL}\s+(.+?)$", re.IGNORECASE)
+_LOCAL_MIN_RE = re.compile(rf"^(?:(.+?)\s+)?{_MINIMIZE_VERB_LOCAL}$", re.IGNORECASE)
+_LOCAL_MAX_RE = re.compile(rf"^(?:(.+?)\s+)?{_MAXIMIZE_VERB_LOCAL}$", re.IGNORECASE)
+_LOCAL_FOCUS_RE = re.compile(rf"^(.+?)\s+{_FOCUS_VERB_LOCAL}$", re.IGNORECASE)
+
+# Never fast-path sensitive or compound visual commands (English, Telugu, Hindi)
 _COMPLEX_OR_SENSITIVE_RE = re.compile(
     r"\b(delete|remove|rm\s|send|email|mail|pay|buy|purchase|checkout|"
     r"install|uninstall|login|log\s+in|sign\s+in|search|click|scroll|compute|"
-    r"calculate|then|download|upload|post|submit|reply|close\s+all|play|watch)\b|password",
+    r"calculate|then|download|upload|post|submit|reply|close\s+all|play|watch|"
+    r"tolaginchu|tolaginchandi|pampandi|pampu|chellinchandi|chellinchu|konandi|"
+    r"hatao|hataye|mitao|bhejo|bhejein|bhugtan|kharido|paise\s+bhejo)\b|"
+    r"password|తొలగించ|డిలీట్|పంపండి|పంపు|చెల్లించ|ఆర్డర్|కొనుగోలు|"
+    r"मिटाओ|मिटाएं|हटाओ|हटाएं|डिलीट|भेजो|भेजें|भुगतान|ऑर्डर|खरीदो|खरीदें",
     re.IGNORECASE,
 )
 
@@ -206,5 +279,54 @@ def match_fast_path(task_text: str, executor_name: str = "windows") -> list[Fast
                     f"Focus '{target}' window instantly",
                 )
             ]
+
+    # 7. Telugu & Hindi instant fast-path commands (script + romanised)
+    def _resolve_localized_open(raw_target: str) -> list[FastStep] | None:
+        t = raw_target.strip().strip("\"'")
+        t_low = t.lower()
+        if t in _LOCALIZED_TARGETS:
+            kind, val = _LOCALIZED_TARGETS[t]
+            return [FastStep("open_url" if kind == "url" else "launch_app", {"url": val} if kind == "url" else {"app_name": val}, f"Open {t}")]
+        if t_low in _LOCALIZED_TARGETS:
+            kind, val = _LOCALIZED_TARGETS[t_low]
+            return [FastStep("open_url" if kind == "url" else "launch_app", {"url": val} if kind == "url" else {"app_name": val}, f"Open {t}")]
+        if t_low in _SITE_SHORTCUTS:
+            return [FastStep("open_url", {"url": _SITE_SHORTCUTS[t_low]}, f"Open {t_low} in browser")]
+        if t_low in WINDOWS_APPS:
+            return [FastStep("launch_app", {"app_name": t_low}, f"Launch {t_low} instantly")]
+        if _OPEN_URL_RE.match(f"open {t_low}"):
+            return [FastStep("open_url", {"url": t_low}, f"Open {t_low} in browser")]
+        return None
+
+    def _resolve_localized_target_name(raw_target: str) -> str:
+        t = (raw_target or "").strip()
+        if t in _LOCALIZED_TARGETS:
+            return _LOCALIZED_TARGETS[t][1]
+        if t.lower() in _LOCALIZED_TARGETS:
+            return _LOCALIZED_TARGETS[t.lower()][1]
+        return t
+
+    for pattern in (_LOCAL_OPEN_SUFFIX_RE, _LOCAL_OPEN_PREFIX_RE):
+        m_loc = pattern.match(cleaned)
+        if m_loc:
+            resolved = _resolve_localized_open(m_loc.group(1))
+            if resolved:
+                return resolved
+
+    m_lmin = _LOCAL_MIN_RE.match(cleaned)
+    if m_lmin:
+        tgt = _resolve_localized_target_name(m_lmin.group(1) or "")
+        return [FastStep("minimize_window", {"title_query": tgt}, f"Minimize {tgt or 'active window'} instantly")]
+
+    m_lmax = _LOCAL_MAX_RE.match(cleaned)
+    if m_lmax:
+        tgt = _resolve_localized_target_name(m_lmax.group(1) or "")
+        return [FastStep("maximize_window", {"title_query": tgt}, f"Maximize {tgt or 'active window'} instantly")]
+
+    m_lfoc = _LOCAL_FOCUS_RE.match(cleaned)
+    if m_lfoc:
+        tgt = _resolve_localized_target_name(m_lfoc.group(1))
+        if tgt and len(tgt) <= 40:
+            return [FastStep("focus_window", {"title_query": tgt}, f"Focus '{tgt}' window instantly")]
 
     return None

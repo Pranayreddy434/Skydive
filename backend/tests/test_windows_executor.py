@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from PIL import Image
 
+from app.executors.base import ControlInfo
 from app.executors.windows_executor import (
     WindowsExecutor,
     compute_scaled_size,
@@ -164,4 +165,51 @@ def test_move_drag_type_press_scroll_wait():
 
     ex.wait(0.5)
     assert slept == [0.5]
+
+
+def test_inspect_control_scales_coordinates():
+    seen: list[tuple] = []
+
+    def fake_inspector(sx, sy):
+        seen.append((sx, sy))
+        return ControlInfo(name="Send", control_type="Button", source="uia")
+
+    ex = WindowsExecutor(
+        max_width=1280,
+        mss_factory=_make_fake_mss_factory(2560, 1440, left=100, top=50),
+        pyautogui_module=_make_fake_pyautogui(),
+        control_inspector=fake_inspector,
+        init_dpi=False,
+    )
+    ex.screenshot()
+    info = ex.inspect_control(640, 360)
+    assert info is not None and info.name == "Send" and info.control_type == "Button"
+    assert seen == [(1380, 770)]
+
+    ex.inspect_control()
+    assert seen[-1] == (None, None)
+
+
+def test_list_elements_scales_coords_and_filters_monitor():
+    raw_items = [
+        {"name": "Save", "control_type": "Button", "bounds": [1100, 150, 1300, 250]},
+        {"name": "OffMonitor", "control_type": "Button", "bounds": [50, 150, 150, 250]},
+    ]
+    ex = WindowsExecutor(
+        max_width=1280,
+        mss_factory=_make_fake_mss_factory(2560, 1440, left=1000, top=100),
+        pyautogui_module=_make_fake_pyautogui(),
+        element_lister=lambda max_el: raw_items,
+        init_dpi=False,
+    )
+    ex.screenshot()
+    elements = ex.list_elements(max_elements=10)
+    assert len(elements) == 1
+    el = elements[0]
+    assert el.id == 1
+    assert el.name == "Save"
+    assert el.control_type == "Button"
+    # Raw center = (1200, 200), minus origin (1000, 100) = (200, 100), scaled by 0.5 = (100, 50)
+    assert (el.center_x, el.center_y) == (100, 50)
+    assert "[1] Button \"Save\" (100, 50)" in el.format_line()
 

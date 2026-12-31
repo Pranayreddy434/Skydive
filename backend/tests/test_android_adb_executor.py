@@ -13,6 +13,8 @@ from app.executors.android_adb_executor import (
     AndroidAdbExecutor,
     escape_adb_text,
     parse_adb_devices,
+    parse_uiautomator_elements,
+    parse_uiautomator_xml,
     parse_wm_size,
 )
 
@@ -141,4 +143,43 @@ def test_android_actions_and_scaling():
 
     with pytest.raises(ValueError, match="Unsupported Android key"):
         ex.press_key("ctrl+shift+z")
+
+
+def test_parse_uiautomator_xml_point_and_focus():
+    xml = (
+        "UI hierchary dumped to: /dev/tty\n"
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<hierarchy rotation=\"0\">"
+        '<node bounds="[0,0][1080,2400]" text="" class="android.widget.FrameLayout" focused="false">'
+        '<node bounds="[800,1900][1040,2040]" text="Pay" content-desc="" class="android.widget.Button" focused="false" />'
+        '<node bounds="[50,1900][750,2040]" text="" content-desc="Message box" class="android.widget.EditText" focused="true" />'
+        "</node></hierarchy>"
+    )
+    btn = parse_uiautomator_xml(xml, 900, 1950)
+    assert btn is not None and btn.name == "Pay" and btn.control_type == "android.widget.Button"
+
+    focused = parse_uiautomator_xml(xml)
+    assert focused is not None and focused.name == "Message box"
+    assert parse_uiautomator_xml("not xml") is None
+
+
+def test_parse_uiautomator_elements_scales_coords():
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<hierarchy rotation=\"0\">"
+        '<node bounds="[0,0][1080,2400]" text="Header" class="android.widget.TextView" clickable="false" />'
+        '<node bounds="[200,400][600,600]" text="Wi-Fi" content-desc="" class="android.widget.Switch" clickable="true" />'
+        '<node bounds="[700,1900][1000,2100]" text="" content-desc="Send message" class="android.widget.Button" clickable="true" />'
+        "</hierarchy>"
+    )
+    els = parse_uiautomator_elements(xml, raw_width=1080, raw_height=2400, scaled_width=540, scaled_height=1200)
+    assert len(els) == 2
+    assert els[0].id == 1
+    assert els[0].name == "Wi-Fi"
+    assert els[0].control_type == "Switch"
+    # Raw center = (400, 500) -> scaled 0.5x = (200, 250)
+    assert (els[0].center_x, els[0].center_y) == (200, 250)
+    assert els[1].id == 2
+    assert els[1].name == "Send message"
+    assert (els[1].center_x, els[1].center_y) == (425, 1000)
 

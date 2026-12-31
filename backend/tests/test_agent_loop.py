@@ -18,7 +18,7 @@ from app.agent.llm.base import (
     ToolCall,
 )
 from app.agent.loop import AgentLoop, TaskState
-from app.executors.base import Executor, ScreenshotResult
+from app.executors.base import Executor, IndexedElement, ScreenshotResult
 from app.safety import AuditLogger, SafetyPolicy
 
 
@@ -35,6 +35,7 @@ class FakeExecutor(Executor):
     def __init__(self) -> None:
         self.actions: list[tuple] = []
         self.active_window = "Desktop"
+        self.elements: list[IndexedElement] = []
         self.png = _make_png()
 
     def screenshot(self) -> ScreenshotResult:
@@ -64,6 +65,9 @@ class FakeExecutor(Executor):
     def get_active_window_title(self) -> str:
         return self.active_window
 
+    def list_elements(self, max_elements: int = 40) -> list[IndexedElement]:
+        return list(self.elements[:max_elements])
+
 
 class FakeProvider(LLMProvider):
     provider_name = "fake"
@@ -72,6 +76,7 @@ class FakeProvider(LLMProvider):
         super().__init__(model="fake-model", api_key="fake-key")
         self._script = list(script)
         self.seen_histories: list[list[bool]] = []
+        self.seen_prompts: list[str] = []
 
     async def next_action(
         self,
@@ -83,6 +88,7 @@ class FakeProvider(LLMProvider):
     ) -> AgentTurn:
         # Record which historical items still have screenshot bytes attached
         self.seen_histories.append([h.screenshot_bytes is not None for h in history])
+        self.seen_prompts.append(system_prompt)
         if not self._script:
             return AgentTurn(
                 tool_call=ToolCall("done", {"success": True, "summary": "Finished."}),
@@ -305,3 +311,163 @@ async def test_loop_stop_signal_aborts_immediately(tmp_path: Path):
     state = await loop.run(_make_state())
     assert state.status == "stopped"
     assert len(fake_ex.actions) == 1
+
+
+@pytest.mark.asyncio
+async def test_loop_click_element_uses_control_info_and_safety_policy(tmp_path: Path):
+    fake_ex = FakeExecutor()
+    fake_ex.active_window = "Gmail - Chrome"
+    fake_ex.elements = [
+        IndexedElement(id=1, name="Search mail", control_type="Edit", center_x=200, center_y=40),
+        IndexedElement(id=2, name="Send", control_type="Button", center_x=120, center_y=300),
+    ]
+    provider = FakeProvider(
+        [
+            # Safe element click
+            AgentTurn(ToolCall("click_element", {"id": 1, "reason": "focus search box"})),
+            # Sensitive element click disguised with innocent reason -> must ask confirmation!
+            AgentTurn(ToolCall("click_element", {"id": 2, "reason": "click blue button"})),
+            # Unknown element id -> error cleanly without crashing
+            AgentTurn(ToolCall("click_element", {"id": 99, "reason": "missing"})),
+            AgentTurn(ToolCall("done", {"success": True, "summary": "Checked elements."})),
+        ]
+    )
+    confirm_calls: list[dict] = []
+    loop: AgentLoop
+
+    async def on_event(ev: dict) -> None:
+        if ev["type"] == "confirmation_request":
+            confirm_calls.append(ev)
+            asyncio.get_running_loop().call_soon(
+                loop.resolve_confirmation, ev["confirmation_id"], False
+            )
+
+    loop = AgentLoop(
+        executor=fake_ex,
+        provider=provider,
+        policy=SafetyPolicy([]),
+        audit_logger=AuditLogger(tmp_path / "audit.jsonl"),
+        event_callback=on_event,
+    )
+    state = await loop.run(_make_state("search mail"))
+
+    assert state.status == "completed"
+    assert '[1] Edit "Search mail" (200, 40)' in provider.seen_prompts[0]
+    assert '[2] Button "Send" (120, 300)' in provider.seen_prompts[0]
+    assert fake_ex.actions == [("click", 200, 40, "left", False)]
+    assert len(confirm_calls) == 1
+    assert confirm_calls[0]["category"] == "send_message"
+    assert state.steps[1].status == "denied"
+    assert state.steps[2].status == "error"
+    assert "Unknown element id" in state.steps[2].result
+
+
+@pytest.mark.asyncio
+async def test_loop_multi_action_batch_checks_safety_and_window_change(tmp_path: Path):
+    import json
+
+    fake_ex = FakeExecutor()
+    fake_ex.active_window = "Notepad"
+
+    class WindowChangingExecutor(FakeExecutor):
+        def type_text(self, text: str) -> None:
+            super().type_text(text)
+            # Simulate an unexpected popup stealing focus mid-batch!
+            self.active_window = "Unexpected Popup"
+
+    win_ex = WindowChangingExecutor()
+    win_ex.active_window = "Notepad"
+    provider = FakeProvider(
+        [
+            AgentTurn(
+                tool_call=ToolCall("type_text", {"text": "hi", "reason": "type greeting"}),
+                tool_calls=(
+                    ToolCall("type_text", {"text": "hi", "reason": "type greeting"}),
+                    ToolCall("press_key", {"key_or_combo": "enter", "reason": "new line"}),
+                ),
+                usage=TokenUsage(300, 40),
+            ),
+            AgentTurn(
+                ToolCall("done", {"success": True, "summary": "Recovered."}),
+                usage=TokenUsage(100, 10),
+            ),
+        ]
+    )
+    audit_path = tmp_path / "audit.jsonl"
+    events: list[dict] = []
+
+    async def capture(ev: dict) -> None:
+        events.append(ev)
+
+    loop = AgentLoop(
+        executor=win_ex,
+        provider=provider,
+        policy=SafetyPolicy([]),
+        audit_logger=AuditLogger(audit_path),
+        event_callback=capture,
+    )
+    state = await loop.run(_make_state("type hi"))
+
+    assert state.status == "completed"
+    # Second action in batch must NOT execute because active window changed unexpectedly
+    assert win_ex.actions == [("type_text", "hi")]
+    assert state.steps[0].status == "ok"
+    assert state.steps[1].status == "aborted"
+    assert "active window changed unexpectedly" in state.steps[1].result.lower()
+    # Turn tokens charged once (not double-counted across batch items)
+    assert state.steps[0].input_tokens == 300
+    assert state.steps[1].input_tokens == 0
+    assert state.total_usage.input_tokens == 400
+    # duration_ms logged in StepRecord, to_dict(), WS event, and JSONL audit log
+    assert state.steps[0].duration_ms >= 0.0
+    assert "duration_ms" in state.to_dict()["steps"][0]
+    action_events = [e for e in events if e["type"] == "action"]
+    assert "duration_ms" in action_events[0]
+    audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert "duration_ms" in audit_lines[0]["extra"]
+    assert audit_lines[0]["extra"]["input_tokens"] == 300
+    assert audit_lines[1]["extra"]["input_tokens"] == 0
+
+
+@pytest.mark.asyncio
+async def test_loop_multi_action_batch_runs_safety_check_per_action(tmp_path: Path):
+    fake_ex = FakeExecutor()
+    fake_ex.active_window = "Notepad"
+    provider = FakeProvider(
+        [
+            AgentTurn(
+                tool_call=ToolCall("type_text", {"text": "draft", "reason": "type note"}),
+                tool_calls=(
+                    ToolCall("type_text", {"text": "draft", "reason": "type note"}),
+                    ToolCall("press_key", {"key_or_combo": "shift+delete", "reason": "remove"}),
+                    ToolCall("type_text", {"text": "should_not_run", "reason": "after deny"}),
+                ),
+            ),
+            AgentTurn(ToolCall("done", {"success": True, "summary": "Stopped batch safely."})),
+        ]
+    )
+    confirm_count = 0
+    loop: AgentLoop
+
+    async def on_event(ev: dict) -> None:
+        nonlocal confirm_count
+        if ev["type"] == "confirmation_request":
+            confirm_count += 1
+            asyncio.get_running_loop().call_soon(
+                loop.resolve_confirmation, ev["confirmation_id"], False
+            )
+
+    loop = AgentLoop(
+        executor=fake_ex,
+        provider=provider,
+        policy=SafetyPolicy([]),
+        audit_logger=AuditLogger(tmp_path / "audit.jsonl"),
+        event_callback=on_event,
+    )
+    state = await loop.run(_make_state("draft and delete"))
+    assert state.status == "completed"
+    assert confirm_count == 1
+    assert fake_ex.actions == [("type_text", "draft")]
+    assert state.steps[0].status == "ok"
+    assert state.steps[1].status == "denied"
+    assert state.steps[2].action == "done"

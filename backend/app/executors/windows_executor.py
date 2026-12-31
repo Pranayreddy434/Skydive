@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import logging
+import subprocess
 import sys
 import time
 from typing import Any
 
 from PIL import Image
 
-from .base import Executor, ScreenshotResult
+from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult
+from app.safety.privacy import detect_password_regions_uia
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +119,115 @@ def normalize_key_combo(key_or_combo: str) -> list[str]:
     return [KEY_ALIASES.get(part, part) for part in parts]
 
 
+def inspect_windows_control_uia(
+    screen_x: int | None = None,
+    screen_y: int | None = None,
+    *,
+    timeout: float = 2.0,
+) -> ControlInfo | None:
+    """Query the real control under `(screen_x, screen_y)` or keyboard focus via Windows UIA.
+
+    Uses built-in .NET `UIAutomationClient` (zero extra pip packages needed).
+    Returns `None` on non-Windows platforms, timeouts, or errors.
+    """
+    if sys.platform != "win32":
+        return None
+
+    if screen_x is not None and screen_y is not None:
+        ps_target = (
+            f"$el = [System.Windows.Automation.AutomationElement]::FromPoint("
+            f"[System.Windows.Point]::new({int(screen_x)}, {int(screen_y)}))"
+        )
+    else:
+        ps_target = "$el = [System.Windows.Automation.AutomationElement]::FocusedElement"
+
+    ps_script = (
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase; "
+        f"{ps_target}; "
+        "if ($null -eq $el) { exit 0 }; "
+        "$r = $el.Current.BoundingRectangle; "
+        "$obj = @{ name = [string]$el.Current.Name; "
+        "control_type = [string]$el.Current.ControlType.ProgrammaticName; "
+        "bounds = @([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom) }; "
+        "$obj | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            return None
+        data = json.loads(raw)
+        b = data.get("bounds")
+        bounds = (int(b[0]), int(b[1]), int(b[2]), int(b[3])) if isinstance(b, list) and len(b) == 4 else None
+        return ControlInfo(
+            name=str(data.get("name", "") or "").strip(),
+            control_type=str(data.get("control_type", "") or "").strip(),
+            source="uia",
+            bounds=bounds,
+        )
+    except Exception:
+        logger.debug("Windows UIA control inspection failed", exc_info=True)
+        return None
+
+
+def list_windows_elements_uia(max_elements: int = 40, *, timeout: float = 2.5) -> list[dict[str, Any]]:
+    """List visible interactive controls inside the foreground window via Windows UIA."""
+    if sys.platform != "win32":
+        return []
+    ps_script = (
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase; "
+        "$fg = [System.Windows.Automation.AutomationElement]::FocusedElement; "
+        "$win = [System.Windows.Automation.AutomationElement]::RootElement; "
+        "if ($null -ne $fg) { "
+        "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; "
+        "  $cur = $fg; while ($null -ne $cur) { $p = $walker.GetParent($cur); "
+        "    if ($null -eq $p -or $p.Current.ClassName -eq '#32769') { $win = $cur; break }; $cur = $p } "
+        "}; "
+        "$cond = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::IsEnabledProperty, $true); "
+        "$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
+        "$out = @(); "
+        "$wanted = @('ControlType.Button','ControlType.Hyperlink','ControlType.MenuItem',"
+        "'ControlType.Edit','ControlType.CheckBox','ControlType.RadioButton',"
+        "'ControlType.TabItem','ControlType.ComboBox','ControlType.ListItem'); "
+        f"foreach ($el in $items) {{ if ($out.Count -ge {int(max_elements)}) {{ break }}; "
+        "  $ct = [string]$el.Current.ControlType.ProgrammaticName; "
+        "  if ($wanted -notcontains $ct) { continue }; "
+        "  $name = [string]$el.Current.Name; "
+        "  if ([string]::IsNullOrWhiteSpace($name)) { continue }; "
+        "  $r = $el.Current.BoundingRectangle; "
+        "  if ($r.Width -le 2 -or $r.Height -le 2) { continue }; "
+        "  $out += @{ name = $name.Trim(); control_type = $ct.Replace('ControlType.',''); "
+        "    bounds = @([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom) } "
+        "}; "
+        "$out | ConvertTo-Json -Compress -Depth 3"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            return []
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return [parsed]
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        logger.debug("Windows UIA element listing failed", exc_info=True)
+        return []
+
+
 def compute_scaled_size(
     raw_width: int, raw_height: int, max_width: int
 ) -> tuple[int, int]:
@@ -147,6 +259,9 @@ class WindowsExecutor(Executor):
         mss_factory: Any | None = None,
         pyautogui_module: Any | None = None,
         active_window_fn: Any | None = None,
+        control_inspector: Any | None = None,
+        element_lister: Any | None = None,
+        password_region_fn: Any | None = None,
         sleep_fn: Any | None = None,
         init_dpi: bool = True,
     ) -> None:
@@ -155,6 +270,9 @@ class WindowsExecutor(Executor):
         self._mss_factory = mss_factory
         self._pyautogui = pyautogui_module
         self._active_window_fn = active_window_fn or get_windows_active_window_title
+        self._control_inspector = control_inspector or inspect_windows_control_uia
+        self._element_lister = element_lister or list_windows_elements_uia
+        self._password_region_fn = password_region_fn or detect_password_regions_uia
         self._sleep_fn = sleep_fn or time.sleep
 
         # Coordinate mapping state updated on each screenshot / screen-size query
@@ -341,4 +459,67 @@ class WindowsExecutor(Executor):
 
     def get_active_window_title(self) -> str:
         return str(self._active_window_fn() or "")
+
+    def inspect_control(
+        self, x: int | None = None, y: int | None = None
+    ) -> ControlInfo | None:
+        if x is not None and y is not None:
+            sx, sy = self.to_screen_coords(x, y)
+            return self._control_inspector(sx, sy)
+        return self._control_inspector(None, None)
+
+    def _to_screenshot_coords(self, screen_x: int, screen_y: int) -> tuple[int, int]:
+        self._ensure_geometry()
+        scale_x = self._scaled_width / float(self._raw_width)
+        scale_y = self._scaled_height / float(self._raw_height)
+        sx = int(round((screen_x - self._origin_x) * scale_x))
+        sy = int(round((screen_y - self._origin_y) * scale_y))
+        sx = max(0, min(self._scaled_width - 1, sx))
+        sy = max(0, min(self._scaled_height - 1, sy))
+        return sx, sy
+
+    def list_elements(self, max_elements: int = 40) -> list[IndexedElement]:
+        self._ensure_geometry()
+        raw_items = self._element_lister(max_elements)
+        elements: list[IndexedElement] = []
+        for idx, item in enumerate(raw_items, start=1):
+            b = item.get("bounds")
+            if not isinstance(b, list) or len(b) != 4:
+                continue
+            x1, y1, x2, y2 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+            cx_raw, cy_raw = (x1 + x2) // 2, (y1 + y2) // 2
+            # Skip elements outside the active monitor
+            if not (
+                self._origin_x <= cx_raw < self._origin_x + self._raw_width
+                and self._origin_y <= cy_raw < self._origin_y + self._raw_height
+            ):
+                continue
+            cx, cy = self._to_screenshot_coords(cx_raw, cy_raw)
+            elements.append(
+                IndexedElement(
+                    id=len(elements) + 1,
+                    name=str(item.get("name", "")).strip(),
+                    control_type=str(item.get("control_type", "")).strip(),
+                    center_x=cx,
+                    center_y=cy,
+                    bounds=(x1, y1, x2, y2),
+                )
+            )
+            if len(elements) >= max_elements:
+                break
+        return elements
+
+    def get_password_regions(self) -> list[tuple[int, int, int, int]]:
+        try:
+            regions = self._password_region_fn()
+            return list(regions) if regions else []
+        except Exception:
+            logger.debug("Password region lookup failed", exc_info=True)
+            return []
+
+    @property
+    def geometry(self) -> tuple[int, int, int, int]:
+        """Return `(origin_x, origin_y, raw_width, raw_height)` of the captured monitor."""
+        self._ensure_geometry()
+        return self._origin_x, self._origin_y, self._raw_width, self._raw_height
 

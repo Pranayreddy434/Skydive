@@ -1,5 +1,29 @@
 export type ExecutorType = 'windows' | 'android';
 export type ProviderType = 'openrouter' | 'local_hf';
+export type VoiceLanguage = 'en-US' | 'en-IN' | 'te-IN' | 'hi-IN';
+
+export interface UndoInfo {
+  undoable: boolean;
+  undo_action?: string;
+  undo_args?: Record<string, unknown>;
+  label: string;
+}
+
+export interface RoutineStep {
+  action: string;
+  args: Record<string, unknown>;
+  reason: string;
+  target_control_name: string;
+  target_control_type: string;
+}
+
+export interface Routine {
+  name: string;
+  task_text: string;
+  executor: ExecutorType;
+  created_at: string;
+  steps: RoutineStep[];
+}
 
 export interface TokenUsage {
   input_tokens: number;
@@ -19,6 +43,10 @@ export interface StepRecord {
   thumbnail: string;
   input_tokens: number;
   output_tokens: number;
+  duration_ms?: number;
+  target_control_name?: string;
+  target_control_type?: string;
+  undo?: UndoInfo;
 }
 
 export interface PendingConfirmation {
@@ -63,6 +91,13 @@ export interface RuntimeSettings {
   has_openrouter_key: boolean;
   transcribe_available: boolean;
   blocked_apps: string[];
+  voice_language?: VoiceLanguage;
+  wake_word_enabled?: boolean;
+  wake_word?: string;
+  push_to_talk?: boolean;
+  privacy_mask_passwords?: boolean;
+  local_only_apps?: string;
+  local_only_app_list?: string[];
 }
 
 export interface WsEvent {
@@ -94,6 +129,8 @@ export interface WsEvent {
   error?: string;
   message?: string;
   token_usage?: TokenUsage;
+  duration_ms?: number;
+  undo?: UndoInfo;
   confirmation_id?: string;
   category?: string;
 }
