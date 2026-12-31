@@ -120,6 +120,15 @@ export class VoiceDeskStore {
     return updated;
   }
 
+  async saveFirstRunSetup(apiKey: string, model: string): Promise<RuntimeSettings> {
+    const updated = await this.api.saveFirstRunSetup({
+      openrouter_api_key: apiKey.trim(),
+      openrouter_model: model.trim(),
+    });
+    this.settings.set(updated);
+    return updated;
+  }
+
   async loadSpend(): Promise<void> {
     try {
       const s = await this.api.getSpend();

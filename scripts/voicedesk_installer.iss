@@ -9,7 +9,8 @@
 AppId={{8F9E2B6C-5D24-4C9A-A13D-7E4B6C2F0A11}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-DefaultDirName={autopf}\{#MyAppName}
+PrivilegesRequired=lowest
+DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 OutputDir=..\release
 OutputBaseFilename=VoiceDeskSetup

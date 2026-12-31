@@ -7,24 +7,61 @@
   VoiceDesk · Double-tap <kbd>Esc</kbd> or press <kbd>Ctrl+Alt+Q</kbd> to stop anytime
 </div>
 
-<!-- First-run Privacy Notice (sleek frosted glass) -->
+<!-- First-run Setup & Privacy Notice (frosted glass) -->
 @if (!store.privacyAccepted()) {
   <div class="modal-backdrop">
     <div class="modal-panel">
       <h2>Privacy &amp; Safety Notice</h2>
       <p class="muted">
         VoiceDesk captures screenshots and sends them <strong>only</strong> to the AI model provider
-        configured in your local <code>.env</code> file.
+        you configure locally.
       </p>
       <ul class="notice-list">
         <li>Close password managers, banking sites, and private chats before running tasks.</li>
         <li>Sensitive actions (messages, deletes, payments, installs, password changes) ask for your approval first.</li>
         <li>Double-tap <kbd>Esc</kbd>, press <kbd>Ctrl+Alt+Q</kbd>, or slam the mouse to a screen corner to stop instantly.</li>
       </ul>
+
+      @if (needsApiKeySetup()) {
+        <div class="setup-box" style="display:flex;flex-direction:column;gap:0.5rem;margin:0.75rem 0;">
+          <label style="display:flex;flex-direction:column;gap:0.25rem;font-size:0.86rem;">
+            <span>OpenRouter API Key (encrypted locally, never returned to browser)</span>
+            <input
+              type="password"
+              name="setupApiKey"
+              [(ngModel)]="setupApiKey"
+              placeholder="sk-or-..."
+              autocomplete="off"
+              style="padding:0.5rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);"
+            />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:0.25rem;font-size:0.86rem;">
+            <span>Model ID</span>
+            <input
+              type="text"
+              name="setupModel"
+              [(ngModel)]="setupModel"
+              placeholder="e.g. openai/gpt-4o-mini or google/gemini-2.5-flash"
+              style="padding:0.5rem 0.65rem;border-radius:8px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);"
+            />
+          </label>
+          @if (setupError()) {
+            <span style="color:#fca5a5;font-size:0.82rem;">{{ setupError() }}</span>
+          }
+        </div>
+      }
+
       <div class="modal-actions">
-        <button type="button" class="btn btn-primary" (click)="store.acceptPrivacy()">
-          Start Listening
-        </button>
+        @if (needsApiKeySetup()) {
+          <button type="button" class="btn" (click)="store.acceptPrivacy()">Skip for now</button>
+          <button type="button" class="btn btn-primary" [disabled]="setupSaving()" (click)="saveSetupAndStart()">
+            {{ setupSaving() ? 'Saving...' : 'Save & Start Listening' }}
+          </button>
+        } @else {
+          <button type="button" class="btn btn-primary" (click)="onAcceptPrivacy()">
+            Start Listening
+          </button>
+        }
       </div>
     </div>
   </div>

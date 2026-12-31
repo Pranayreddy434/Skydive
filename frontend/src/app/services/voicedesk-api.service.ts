@@ -74,6 +74,14 @@ export class VoiceDeskApiService {
     return firstValueFrom(this.http.get<any>(`${this.baseUrl}/spend`, this.requestOptions()));
   }
 
+  saveFirstRunSetup(payload: {
+    openrouter_api_key: string;
+    openrouter_model: string;
+    llm_provider?: 'openrouter' | 'local_hf';
+  }): Promise<RuntimeSettings> {
+    return firstValueFrom(this.http.post<RuntimeSettings>(`${this.baseUrl}/setup`, payload, this.requestOptions()));
+  }
+
   sendCorrection(taskId: string, text: string): Promise<{ task_id: string; accepted: boolean; text: string }> {
     return firstValueFrom(
       this.http.post<any>(`${this.baseUrl}/tasks/${taskId}/correct`, { text }, this.requestOptions())

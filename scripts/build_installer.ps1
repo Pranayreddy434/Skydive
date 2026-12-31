@@ -24,10 +24,11 @@ if (-not $SkipFrontend) {
 }
 
 Write-Host "[2/3] Checking PyInstaller..." -ForegroundColor Cyan
-& $VenvPython -c "import PyInstaller" 2>$null
+& $VenvPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Installing PyInstaller in backend venv..." -ForegroundColor Yellow
     & (Join-Path $BackendDir ".venv\Scripts\pip.exe") install pyinstaller
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install PyInstaller." }
 }
 
 Write-Host "[3/3] Packaging VoiceDesk standalone executable..." -ForegroundColor Cyan
@@ -38,6 +39,20 @@ Push-Location $BackendDir
     --name VoiceDesk `
     --distpath $DistDir `
     --add-data "$FrontendDir\dist\frontend\browser;frontend/dist/frontend/browser" `
+    --exclude-module torch `
+    --exclude-module torchvision `
+    --exclude-module torchaudio `
+    --exclude-module transformers `
+    --exclude-module datasets `
+    --exclude-module bitsandbytes `
+    --exclude-module peft `
+    --exclude-module trl `
+    --exclude-module scipy `
+    --exclude-module sklearn `
+    --exclude-module matplotlib `
+    --exclude-module av `
+    --exclude-module tkinter `
+    --exclude-module pytest `
     --hidden-import uvicorn.logging `
     --hidden-import uvicorn.loops.auto `
     --hidden-import uvicorn.protocols.http.auto `

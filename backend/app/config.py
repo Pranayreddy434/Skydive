@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -11,7 +13,24 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repo root `.env` relative to backend/app/config.py
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_ENV_FILE = _REPO_ROOT / ".env"
+
+
+def is_packaged() -> bool:
+    """Return True when running from a frozen PyInstaller executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_app_data_dir() -> Path:
+    """Return per-user writable data dir (`%LOCALAPPDATA%\\VoiceDesk` when packaged)."""
+    if is_packaged():
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        if base:
+            return Path(base) / "VoiceDesk"
+        return Path.home() / "AppData" / "Local" / "VoiceDesk"
+    return _REPO_ROOT
+
+
+_DEFAULT_ENV_FILE = get_app_data_dir() / ".env"
 
 DEFAULT_BLOCKED_APPS = (
     "1password,bitwarden,keepass,lastpass,dashlane,nordpass,proton pass,"
@@ -175,28 +194,42 @@ class Settings(BaseSettings):
         ]
 
     @property
+    def resolved_env_file(self) -> Path:
+        return get_app_data_dir() / ".env"
+
+    @property
+    def resolved_secret_file(self) -> Path:
+        if is_packaged():
+            return get_app_data_dir() / "openrouter_key.dpapi"
+        return self.resolved_audit_log_path.parent / "openrouter_key.dpapi"
+
+    @property
     def resolved_audit_log_path(self) -> Path:
-        """Resolve the audit log path relative to the backend directory."""
+        """Resolve audit log path (`%LOCALAPPDATA%\\VoiceDesk\\logs` when packaged)."""
         path = Path(self.audit_log_path)
         if path.is_absolute():
             return path
+        if is_packaged():
+            return get_app_data_dir() / path
         backend_root = Path(__file__).resolve().parents[1]
         return backend_root / path
 
     @property
     def resolved_record_dir(self) -> Path:
-        """Resolve the opt-in training recording directory relative to the repo root."""
+        """Resolve the opt-in training recording directory."""
         path = Path(self.record_dir)
         if path.is_absolute():
             return path
-        return _REPO_ROOT / path
+        return get_app_data_dir() / path
 
     @property
     def resolved_token_file(self) -> Path:
-        """Resolve the local auth token file relative to the backend directory."""
+        """Resolve local auth token file (`%LOCALAPPDATA%\\VoiceDesk\\logs` when packaged)."""
         path = Path(self.auth_token_file)
         if path.is_absolute():
             return path
+        if is_packaged():
+            return get_app_data_dir() / path
         backend_root = Path(__file__).resolve().parents[1]
         return backend_root / path
 
@@ -223,6 +256,13 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return cached settings instance."""
-    return Settings()
+    """Return cached settings instance (loading DPAPI secret if `.env` key is blank)."""
+    s = Settings()
+    if not s.openrouter_api_key:
+        from app.safety.secrets import load_secret
+
+        stored = load_secret(s.resolved_secret_file)
+        if stored:
+            s.openrouter_api_key = stored
+    return s
 

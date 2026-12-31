@@ -98,6 +98,14 @@ class CorrectionRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=1000)
 
 
+class FirstRunSetupRequest(BaseModel):
+    """Payload for `POST /setup` (stores API key via DPAPI; never echoed back)."""
+
+    openrouter_api_key: str = Field(default="", max_length=500)
+    openrouter_model: str = Field(default="", max_length=200)
+    llm_provider: Literal["openrouter", "local_hf"] | None = None
+
+
 class SaveRoutineRequest(BaseModel):
     """Payload for `POST /routines`."""
 
@@ -503,6 +511,27 @@ def create_app(
     async def get_spend_summary() -> dict[str, Any]:
         return spend_tracker.summary(daily_limit_usd=runtime.daily_spend_limit_usd)
 
+    @app.post("/setup")
+    async def first_run_setup(body: FirstRunSetupRequest) -> dict[str, Any]:
+        """Store API key securely (DPAPI on Windows) and model ID; never return the key."""
+        from app.safety.secrets import save_secret, upsert_env_var
+
+        if body.llm_provider is not None:
+            runtime.llm_provider = body.llm_provider
+            upsert_env_var(cfg.resolved_env_file, "VOICEDESK_LLM_PROVIDER", body.llm_provider)
+
+        if body.openrouter_model.strip():
+            model_id = body.openrouter_model.strip()
+            runtime.openrouter_model = model_id
+            upsert_env_var(cfg.resolved_env_file, "VOICEDESK_OPENROUTER_MODEL", model_id)
+
+        if body.openrouter_api_key.strip():
+            save_secret(body.openrouter_api_key.strip(), cfg.resolved_secret_file)
+            cfg.openrouter_api_key = body.openrouter_api_key.strip()
+
+        # Always return public dict only (contains has_openrouter_key boolean, NEVER the key)
+        return runtime.to_public_dict(cfg)
+
     def _make_strong_provider_factory() -> Callable[[], LLMProvider] | None:
         if not runtime.strong_openrouter_model.strip():
             return None
@@ -896,7 +925,7 @@ def create_app(
     # Serve the compiled production Angular frontend directly if built (works inside PyInstaller too)
     dist_dir = resolve_frontend_dist_dir()
     if dist_dir.exists() and (dist_dir / "index.html").exists():
-        reserved_prefixes = ("health", "settings", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
+        reserved_prefixes = ("health", "settings", "setup", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):

@@ -14,7 +14,11 @@ from typing import Any
 from PIL import Image
 
 from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult, WindowSnapshot
-from app.safety.privacy import detect_password_regions_uia, detect_password_regions_uia_result
+from app.safety.privacy import (
+    detect_password_regions_uia,
+    detect_password_regions_uia_result,
+    query_password_regions_direct,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,13 +152,13 @@ def capture_windows_snapshot_uia(
     max_elements: int = 40,
     *,
     uia_module: Any | None = None,
-    max_nodes: int = 500,
+    timeout_seconds: float = 2.0,
 ) -> dict[str, Any]:
     """Read interactive elements, focused control, and password rects in ONE in-process UIA pass.
 
-    Replaces slow PowerShell subprocess spawns (typically 10-30x faster per step).
-    Returns `password_scan_ok=False` on error, node-limit hit, or unreadable control
-    so callers fail closed instead of sending an unmasked screenshot to the cloud.
+    Password detection uses `query_password_regions_direct` with a time limit
+    (NO arbitrary node count cap, so pages with 2000+ controls succeed).
+    Returns `password_scan_ok=False` on timeout, COM failure, or unreadable control.
     """
     t0 = time.monotonic()
     if sys.platform != "win32" and uia_module is None:
@@ -186,31 +190,23 @@ def capture_windows_snapshot_uia(
             focused_info = None
 
         elements: list[dict[str, Any]] = []
-        password_regions: list[tuple[int, int, int, int]] = []
-        password_scan_ok = True
-        if fg is not None:
+        # 1. Direct password scan with time limit (passes 2000+ controls, fails closed on error/timeout)
+        password_regions, password_scan_ok = query_password_regions_direct(
+            fg, auto, timeout_seconds=timeout_seconds
+        )
+
+        # 2. Collect up to `max_elements` interactive controls for prompting
+        if fg is not None and max_elements > 0:
             stack = [fg]
-            visited = 0
-            while stack:
-                if visited >= max_nodes:
-                    logger.warning("Windows UIA snapshot hit node limit (%d); failing closed.", max_nodes)
-                    password_scan_ok = False
-                    break
+            deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+            while stack and len(elements) < max_elements and time.monotonic() <= deadline:
                 ctrl = stack.pop()
-                visited += 1
                 try:
-                    is_pw = bool(ctrl.IsPassword)
-                    bounds = _rect_tuple(ctrl.BoundingRectangle)
-                    if is_pw and bounds is not None:
-                        password_regions.append(bounds)
                     ct_name = str(ctrl.ControlTypeName or "")
                     short_type = _WANTED_UIA_TYPES.get(ct_name, "")
-                    if (
-                        len(elements) < max_elements
-                        and short_type
-                        and bounds is not None
-                        and bool(ctrl.IsEnabled)
-                    ):
+                    bounds = _rect_tuple(ctrl.BoundingRectangle)
+                    is_pw = bool(ctrl.IsPassword)
+                    if short_type and bounds is not None and bool(ctrl.IsEnabled):
                         name = str(ctrl.Name or "").strip()
                         if name or is_pw:
                             elements.append(
@@ -225,8 +221,6 @@ def capture_windows_snapshot_uia(
                     if children:
                         stack.extend(children)
                 except Exception:
-                    logger.warning("Windows UIA snapshot could not read a control; failing closed.", exc_info=True)
-                    password_scan_ok = False
                     break
         return {
             "elements": elements,

@@ -8,6 +8,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from typing import Iterable
 
@@ -16,6 +17,8 @@ from PIL import Image, ImageDraw
 logger = logging.getLogger(__name__)
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+# UIAutomation property ID for IsPassword (works directly in native C++ UIAutomationCore.dll)
+_UIA_IS_PASSWORD_PROPERTY_ID = 30037
 
 
 def is_local_only_app(active_window: str, local_only_apps: Iterable[str]) -> bool:
@@ -30,16 +33,112 @@ def is_local_only_app(active_window: str, local_only_apps: Iterable[str]) -> boo
     return False
 
 
+def _extract_rect(ctrl: object) -> tuple[int, int, int, int] | None:
+    rect = getattr(ctrl, "BoundingRectangle", None)
+    if rect is None:
+        return None
+    x1, y1, x2, y2 = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    if x2 > x1 + 2 and y2 > y1 + 2:
+        return (x1, y1, x2, y2)
+    return None
+
+
+def query_password_regions_direct(
+    fg: object,
+    auto: object,
+    *,
+    timeout_seconds: float = 2.0,
+) -> tuple[list[tuple[int, int, int, int]], bool]:
+    """Query password fields directly with a time limit (no arbitrary node count cap).
+
+    Prefers native COM `IUIAutomationElement.FindAll` with an `IsPassword=True`
+    property condition when available so pages with 2000+ controls finish quickly.
+    Falls back to a time-bounded full traversal. Fails closed (`scan_ok=False`)
+    on timeout or any real control-read error.
+    """
+    if fg is None:
+        return [], True
+
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    if timeout_seconds <= 0.0:
+        logger.warning("Password scan timeout already elapsed (%.2fs); failing closed.", timeout_seconds)
+        return [], False
+
+    # Fast path 1: injectable or native FindAllPasswordControls helper
+    direct_fn = getattr(fg, "FindAllPasswordControls", None)
+    if callable(direct_fn):
+        try:
+            matches = direct_fn()
+            if time.monotonic() > deadline:
+                logger.warning("Direct password query timed out after %.2fs; failing closed.", timeout_seconds)
+                return [], False
+            regions: list[tuple[int, int, int, int]] = []
+            for m in matches or []:
+                rect = _extract_rect(m)
+                if rect is not None:
+                    regions.append(rect)
+            return regions, True
+        except Exception:
+            logger.warning("Direct password query failed; failing closed.", exc_info=True)
+            return [], False
+
+    # Fast path 2: native `uiautomation` COM IUIAutomation.CreatePropertyCondition + FindAll
+    client_getter = getattr(auto, "_AutomationClient", None)
+    el_com = getattr(fg, "Element", None)
+    if client_getter is not None and el_com is not None:
+        try:
+            uia_client = client_getter.instance().IUIAutomation
+            cond = uia_client.CreatePropertyCondition(_UIA_IS_PASSWORD_PROPERTY_ID, True)
+            arr = el_com.FindAll(4, cond)  # TreeScope_Descendants = 4
+            if time.monotonic() > deadline:
+                logger.warning("UIA COM FindAll password query timed out; failing closed.")
+                return [], False
+            regions = []
+            if arr is not None:
+                for i in range(arr.Length):
+                    if time.monotonic() > deadline:
+                        return regions, False
+                    elem = arr.GetElement(i)
+                    r = elem.CurrentBoundingRectangle
+                    if r.right > r.left + 2 and r.bottom > r.top + 2:
+                        regions.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            return regions, True
+        except Exception:
+            logger.warning("UIA COM direct password query failed; failing closed.", exc_info=True)
+            return [], False
+
+    # Fallback: full traversal with NO node count cap, bounded ONLY by time limit
+    regions = []
+    stack = [fg]
+    while stack:
+        if time.monotonic() > deadline:
+            logger.warning("UIA password scan timed out after %.2fs; failing closed.", timeout_seconds)
+            return regions, False
+        ctrl = stack.pop()
+        try:
+            if bool(ctrl.IsPassword):
+                rect = _extract_rect(ctrl)
+                if rect is not None:
+                    regions.append(rect)
+            children = ctrl.GetChildren()
+            if children:
+                stack.extend(children)
+        except Exception:
+            logger.warning("UIA password scan could not read a control; failing closed.", exc_info=True)
+            return regions, False
+    return regions, True
+
+
 def detect_password_regions_uia_result(
     *,
     uia_module: object | None = None,
-    max_nodes: int = 500,
+    timeout_seconds: float = 2.0,
 ) -> tuple[list[tuple[int, int, int, int]], bool]:
-    """Find password input rects in the foreground window using in-process `uiautomation`.
+    """Find password input rects in the foreground window using a direct UIA query.
 
     Returns `(regions, scan_ok)`:
     - `scan_ok=True, regions=[]` means the entire scan succeeded and no password fields exist.
-    - `scan_ok=False` means detection FAILED, hit the node limit, or could not read a control;
+    - `scan_ok=False` means detection FAILED, timed out, or could not read a control;
       callers MUST fail closed (route to local model or refuse to send the unmasked screenshot).
     """
     if sys.platform != "win32" and uia_module is None:
@@ -52,43 +151,15 @@ def detect_password_regions_uia_result(
         init_ctx = getattr(auto, "UIAutomationInitializerInThread", None)
         if init_ctx is not None:
             with init_ctx():
-                return _scan_password_rects_in_process(auto, max_nodes=max_nodes)
-        return _scan_password_rects_in_process(auto, max_nodes=max_nodes)
+                return query_password_regions_direct(
+                    auto.GetForegroundControl(), auto, timeout_seconds=timeout_seconds
+                )
+        return query_password_regions_direct(
+            auto.GetForegroundControl(), auto, timeout_seconds=timeout_seconds
+        )
     except Exception:
         logger.warning("In-process UIA password field detection failed (fail-closed)", exc_info=True)
         return [], False
-
-
-def _scan_password_rects_in_process(
-    auto: object,
-    *,
-    max_nodes: int = 500,
-) -> tuple[list[tuple[int, int, int, int]], bool]:
-    fg = auto.GetForegroundControl()  # type: ignore[attr-defined]
-    if fg is None:
-        return [], True
-    regions: list[tuple[int, int, int, int]] = []
-    stack = [fg]
-    visited = 0
-    while stack:
-        if visited >= max_nodes:
-            logger.warning("UIA password scan hit node limit (%d); failing closed.", max_nodes)
-            return regions, False
-        ctrl = stack.pop()
-        visited += 1
-        try:
-            is_pw = bool(ctrl.IsPassword)
-            if is_pw:
-                rect = ctrl.BoundingRectangle
-                if rect and rect.right > rect.left + 2 and rect.bottom > rect.top + 2:
-                    regions.append((int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
-            children = ctrl.GetChildren()
-            if children:
-                stack.extend(children)
-        except Exception:
-            logger.warning("UIA password scan could not read a control; failing closed.", exc_info=True)
-            return regions, False
-    return regions, True
 
 
 def detect_password_regions_uia(timeout: float = 2.0) -> list[tuple[int, int, int, int]]:

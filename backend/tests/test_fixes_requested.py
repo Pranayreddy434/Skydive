@@ -82,32 +82,144 @@ def test_main_entrypoint_starts_uvicorn_and_installer_iss_exists(monkeypatch):
     assert "VoiceDesk.exe" in content
 
 
-# 2. Password scan fails closed on node limit OR unreadable control
-def test_password_scan_fails_closed_on_limit_and_unreadable_control():
-    # Node limit hit: 3 nodes with max_nodes=2
-    c3 = SimpleNamespace(IsPassword=False, BoundingRectangle=None, ControlTypeName="TextControl", Name="c3", IsEnabled=True, GetChildren=lambda: [])
-    c2 = SimpleNamespace(IsPassword=False, BoundingRectangle=None, ControlTypeName="TextControl", Name="c2", IsEnabled=True, GetChildren=lambda: [c3])
-    c1 = SimpleNamespace(IsPassword=False, BoundingRectangle=None, ControlTypeName="WindowControl", Name="c1", IsEnabled=True, GetChildren=lambda: [c2])
-    auto_limit = SimpleNamespace(GetForegroundControl=lambda: c1, GetFocusedControl=lambda: None)
+# 2. Direct password scan passes on 2000+ controls, fails closed on timeout or unreadable control
+def test_password_scan_2000_controls_passes_and_fails_closed_on_error_or_timeout():
+    # Page with 2,200 controls + 1 password field at the end -> MUST succeed and find it!
+    pw_rect = SimpleNamespace(left=30, top=40, right=230, bottom=70)
+    pw_ctrl = SimpleNamespace(
+        IsPassword=True,
+        BoundingRectangle=pw_rect,
+        ControlTypeName="EditControl",
+        Name="Password",
+        IsEnabled=True,
+        GetChildren=lambda: [],
+    )
+    children = [
+        SimpleNamespace(
+            IsPassword=False,
+            BoundingRectangle=None,
+            ControlTypeName="TextControl",
+            Name=f"label-{i}",
+            IsEnabled=True,
+            GetChildren=lambda: [],
+        )
+        for i in range(2200)
+    ] + [pw_ctrl]
+    big_root = SimpleNamespace(
+        IsPassword=False,
+        BoundingRectangle=None,
+        ControlTypeName="WindowControl",
+        Name="BigPage",
+        IsEnabled=True,
+        GetChildren=lambda: children,
+    )
+    auto_big = SimpleNamespace(GetForegroundControl=lambda: big_root, GetFocusedControl=lambda: None)
 
-    _, ok_limit = detect_password_regions_uia_result(uia_module=auto_limit, max_nodes=2)
-    assert ok_limit is False
-    snap_limit = capture_windows_snapshot_uia(uia_module=auto_limit, max_nodes=2)
-    assert snap_limit["password_scan_ok"] is False
+    regs, ok_big = detect_password_regions_uia_result(uia_module=auto_big, timeout_seconds=5.0)
+    assert ok_big is True
+    assert regs == [(30, 40, 230, 70)]
 
-    # Unreadable child control raising on IsPassword
+    snap_big = capture_windows_snapshot_uia(uia_module=auto_big, timeout_seconds=5.0)
+    assert snap_big["password_scan_ok"] is True
+    assert snap_big["password_regions"] == [(30, 40, 230, 70)]
+
+    # Direct FindAllPasswordControls path (native property condition simulation)
+    direct_root = SimpleNamespace(
+        IsPassword=False,
+        BoundingRectangle=None,
+        ControlTypeName="WindowControl",
+        Name="DirectBigPage",
+        IsEnabled=True,
+        FindAllPasswordControls=lambda: [pw_ctrl],
+        GetChildren=lambda: children,
+    )
+    auto_direct = SimpleNamespace(GetForegroundControl=lambda: direct_root, GetFocusedControl=lambda: None)
+    d_regs, d_ok = detect_password_regions_uia_result(uia_module=auto_direct, timeout_seconds=2.0)
+    assert d_ok is True and d_regs == [(30, 40, 230, 70)]
+
+    # Timeout reached -> MUST fail closed!
+    _, ok_timeout = detect_password_regions_uia_result(uia_module=auto_big, timeout_seconds=0.0)
+    assert ok_timeout is False
+
+    # Unreadable child control raising on IsPassword -> MUST fail closed!
     class BadControl:
         @property
         def IsPassword(self):
             raise RuntimeError("UIA access denied")
 
-    bad_root = SimpleNamespace(IsPassword=False, BoundingRectangle=None, ControlTypeName="WindowControl", Name="root", IsEnabled=True, GetChildren=lambda: [BadControl()])
+    bad_root = SimpleNamespace(
+        IsPassword=False,
+        BoundingRectangle=None,
+        ControlTypeName="WindowControl",
+        Name="root",
+        IsEnabled=True,
+        GetChildren=lambda: [BadControl()],
+    )
     auto_err = SimpleNamespace(GetForegroundControl=lambda: bad_root, GetFocusedControl=lambda: None)
 
     _, ok_err = detect_password_regions_uia_result(uia_module=auto_err)
     assert ok_err is False
     snap_err = capture_windows_snapshot_uia(uia_module=auto_err)
     assert snap_err["password_scan_ok"] is False
+
+
+# 2b. Packaged paths resolve under %LOCALAPPDATA%\VoiceDesk
+def test_packaged_paths_use_localappdata(tmp_path: Path, monkeypatch):
+    from app.config import Settings, get_app_data_dir
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    data_dir = get_app_data_dir()
+    assert data_dir == tmp_path / "VoiceDesk"
+
+    s = Settings(_env_file=None)
+    assert s.resolved_env_file == data_dir / ".env"
+    assert s.resolved_audit_log_path == data_dir / "logs" / "actions.jsonl"
+    assert s.resolved_token_file == data_dir / "logs" / ".auth_token"
+    assert s.resolved_routines_path == data_dir / "logs" / "routines.json"
+    assert s.resolved_history_path == data_dir / "logs" / "task_history.jsonl"
+    assert s.resolved_secret_file == data_dir / "openrouter_key.dpapi"
+
+
+# 3. First-run setup endpoint stores key securely (DPAPI) and NEVER returns it to browser
+def test_first_run_setup_stores_key_securely_without_echoing(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import create_app
+    from app.safety.secrets import load_secret
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    secret_val = "dummy-test-key-for-dpapi"
+    s = Settings(
+        _env_file=None,
+        VOICEDESK_AUTH_TOKEN="setup-tok",
+        OPENROUTER_API_KEY="",
+    )
+    app = create_app(settings=s, enable_killswitch=False)
+    headers = {"X-VoiceDesk-Token": "setup-tok"}
+    with TestClient(app) as client:
+        resp = client.post(
+            "/setup",
+            json={"openrouter_api_key": secret_val, "openrouter_model": "openai/gpt-4o-mini"},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        body_text = resp.text
+        # Key must NEVER be returned to the browser!
+        assert secret_val not in body_text
+        data = resp.json()
+        assert data["has_openrouter_key"] is True
+        assert data["openrouter_model"] == "openai/gpt-4o-mini"
+
+        # Encrypted secret file exists and decrypts back on backend
+        assert s.resolved_secret_file.is_file()
+        assert load_secret(s.resolved_secret_file) == secret_val
+        # Model persisted to %LOCALAPPDATA%\VoiceDesk\.env without the raw API key
+        env_text = s.resolved_env_file.read_text(encoding="utf-8")
+        assert "VOICEDESK_OPENROUTER_MODEL=openai/gpt-4o-mini" in env_text
+        assert secret_val not in env_text
 
 
 # 3. MCP take_screenshot applies password masking and fails closed
