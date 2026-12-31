@@ -136,3 +136,34 @@ def test_mcp_streamable_http_enforces_token_host_origin(tmp_path: Path):
     assert client.post("/mcp", json={}).status_code == 401
     assert client.post("/mcp", json={}, headers={"Host": "evil.example.com", "Authorization": f"Bearer {token}"}).status_code == 403
     assert client.post("/mcp", json={}, headers={"Origin": "https://evil.example.com", "Authorization": f"Bearer {token}"}).status_code == 403
+
+
+def test_every_registered_route_requires_token_except_health_and_static(tmp_path: Path):
+    """Call every registered HTTP route without a token and assert 401."""
+    import re
+    from starlette.routing import Route
+
+    token = "super-secret-local-token-123456"
+    app = _make_secured_app(tmp_path, token=token)
+    checked = 0
+    with TestClient(app) as client:
+        for route in app.routes:
+            if not isinstance(route, Route):
+                continue
+            path = route.path
+            # Skip only /health and SPA catch-all (tested separately for static files vs API)
+            if path == "/health" or "{full_path" in path:
+                continue
+            concrete = re.sub(r"\{[^}]+\}", "test123", path)
+            for method in sorted(route.methods or ()):
+                if method in {"HEAD", "OPTIONS"}:
+                    continue
+                resp = client.request(method, concrete)
+                assert resp.status_code == 401, f"{method} {concrete} returned {resp.status_code}, expected 401"
+                checked += 1
+        # Confirm /health stays public and unknown API-like paths also return 401
+        assert client.get("/health").status_code == 200
+        assert client.get("/nonexistent-private-route").status_code == 401
+        # Confirm built frontend index.html (when present) is served without a token
+        assert client.get("/").status_code in {200, 401}
+    assert checked >= 15

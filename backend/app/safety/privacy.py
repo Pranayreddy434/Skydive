@@ -17,8 +17,8 @@ from PIL import Image, ImageDraw
 logger = logging.getLogger(__name__)
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
-# UIAutomation property ID for IsPassword (works directly in native C++ UIAutomationCore.dll)
-_UIA_IS_PASSWORD_PROPERTY_ID = 30037
+# UIAutomation property ID for IsPassword (PropertyId.IsPasswordProperty == 30019)
+_UIA_IS_PASSWORD_PROPERTY_ID = 30019
 
 
 def is_local_only_app(active_window: str, local_only_apps: Iterable[str]) -> bool:
@@ -52,16 +52,19 @@ def query_password_regions_direct(
     """Query password fields directly with a time limit (no arbitrary node count cap).
 
     Prefers native COM `IUIAutomationElement.FindAll` with an `IsPassword=True`
-    property condition when available so pages with 2000+ controls finish quickly.
-    Falls back to a time-bounded full traversal. Fails closed (`scan_ok=False`)
-    on timeout or any real control-read error.
+    property condition (importing `_AutomationClient` from `uiautomation.uiautomation`)
+    so pages with 2000+ controls finish quickly. Falls back to a time-bounded full
+    traversal. Logs which search path ran and elapsed milliseconds. Fails closed
+    (`scan_ok=False`) on timeout or any real control-read error.
     """
+    t0 = time.monotonic()
     if fg is None:
+        logger.info("Password scan path=empty_foreground elapsed=%.1fms ok=True count=0", (time.monotonic() - t0) * 1000.0)
         return [], True
 
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    deadline = t0 + max(0.0, float(timeout_seconds))
     if timeout_seconds <= 0.0:
-        logger.warning("Password scan timeout already elapsed (%.2fs); failing closed.", timeout_seconds)
+        logger.warning("Password scan path=timeout_before_start elapsed=0.0ms ok=False")
         return [], False
 
     # Fast path 1: injectable or native FindAllPasswordControls helper
@@ -69,42 +72,57 @@ def query_password_regions_direct(
     if callable(direct_fn):
         try:
             matches = direct_fn()
+            elapsed = (time.monotonic() - t0) * 1000.0
             if time.monotonic() > deadline:
-                logger.warning("Direct password query timed out after %.2fs; failing closed.", timeout_seconds)
+                logger.warning("Password scan path=direct_helper elapsed=%.1fms ok=False reason=timeout", elapsed)
                 return [], False
             regions: list[tuple[int, int, int, int]] = []
             for m in matches or []:
                 rect = _extract_rect(m)
                 if rect is not None:
                     regions.append(rect)
+            logger.info("Password scan path=direct_helper elapsed=%.1fms ok=True count=%d", elapsed, len(regions))
             return regions, True
         except Exception:
-            logger.warning("Direct password query failed; failing closed.", exc_info=True)
+            elapsed = (time.monotonic() - t0) * 1000.0
+            logger.warning("Password scan path=direct_helper elapsed=%.1fms ok=False reason=error", elapsed, exc_info=True)
             return [], False
 
     # Fast path 2: native `uiautomation` COM IUIAutomation.CreatePropertyCondition + FindAll
+    # `_AutomationClient` is NOT exported on top-level `uiautomation`; import from `uiautomation.uiautomation`.
     client_getter = getattr(auto, "_AutomationClient", None)
+    if client_getter is None and getattr(auto, "__name__", "") == "uiautomation":
+        try:
+            from uiautomation.uiautomation import _AutomationClient as client_getter  # type: ignore[no-redef]
+        except Exception:
+            client_getter = None
+
     el_com = getattr(fg, "Element", None)
     if client_getter is not None and el_com is not None:
         try:
+            prop_id = getattr(getattr(auto, "PropertyId", None), "IsPasswordProperty", _UIA_IS_PASSWORD_PROPERTY_ID)
             uia_client = client_getter.instance().IUIAutomation
-            cond = uia_client.CreatePropertyCondition(_UIA_IS_PASSWORD_PROPERTY_ID, True)
+            cond = uia_client.CreatePropertyCondition(prop_id, True)
             arr = el_com.FindAll(4, cond)  # TreeScope_Descendants = 4
+            elapsed = (time.monotonic() - t0) * 1000.0
             if time.monotonic() > deadline:
-                logger.warning("UIA COM FindAll password query timed out; failing closed.")
+                logger.warning("Password scan path=com_findall elapsed=%.1fms ok=False reason=timeout", elapsed)
                 return [], False
             regions = []
             if arr is not None:
                 for i in range(arr.Length):
                     if time.monotonic() > deadline:
+                        logger.warning("Password scan path=com_findall elapsed=%.1fms ok=False reason=timeout_iter", (time.monotonic() - t0) * 1000.0)
                         return regions, False
                     elem = arr.GetElement(i)
                     r = elem.CurrentBoundingRectangle
                     if r.right > r.left + 2 and r.bottom > r.top + 2:
                         regions.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            logger.info("Password scan path=com_findall elapsed=%.1fms ok=True count=%d", (time.monotonic() - t0) * 1000.0, len(regions))
             return regions, True
         except Exception:
-            logger.warning("UIA COM direct password query failed; failing closed.", exc_info=True)
+            elapsed = (time.monotonic() - t0) * 1000.0
+            logger.warning("Password scan path=com_findall elapsed=%.1fms ok=False reason=error", elapsed, exc_info=True)
             return [], False
 
     # Fallback: full traversal with NO node count cap, bounded ONLY by time limit
@@ -112,7 +130,7 @@ def query_password_regions_direct(
     stack = [fg]
     while stack:
         if time.monotonic() > deadline:
-            logger.warning("UIA password scan timed out after %.2fs; failing closed.", timeout_seconds)
+            logger.warning("Password scan path=dfs_fallback elapsed=%.1fms ok=False reason=timeout", (time.monotonic() - t0) * 1000.0)
             return regions, False
         ctrl = stack.pop()
         try:
@@ -124,8 +142,9 @@ def query_password_regions_direct(
             if children:
                 stack.extend(children)
         except Exception:
-            logger.warning("UIA password scan could not read a control; failing closed.", exc_info=True)
+            logger.warning("Password scan path=dfs_fallback elapsed=%.1fms ok=False reason=error", (time.monotonic() - t0) * 1000.0, exc_info=True)
             return regions, False
+    logger.info("Password scan path=dfs_fallback elapsed=%.1fms ok=True count=%d", (time.monotonic() - t0) * 1000.0, len(regions))
     return regions, True
 
 

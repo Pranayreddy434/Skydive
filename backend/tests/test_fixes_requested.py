@@ -270,3 +270,22 @@ def test_space_and_enter_require_confirmation_in_risky_windows(
     )
     assert decision.requires_confirmation is True
     assert decision.category == expected_category
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires Windows and real uiautomation library")
+def test_real_windows_uia_direct_password_scan_logs_path_and_timing(caplog):
+    import logging
+    from uiautomation.uiautomation import _AutomationClient
+
+    assert _AutomationClient is not None
+    with caplog.at_level(logging.INFO, logger="app.safety.privacy"):
+        regs, ok = detect_password_regions_uia_result(timeout_seconds=3.0)
+
+    assert isinstance(regs, list)
+    assert isinstance(ok, bool)
+    messages = [r.getMessage() for r in caplog.records if "Password scan path=" in r.getMessage()]
+    assert len(messages) >= 1, f"Expected search path log, got: {[r.getMessage() for r in caplog.records]}"
+    log_line = messages[-1]
+    assert "elapsed=" in log_line
+    assert any(p in log_line for p in ("path=com_findall", "path=empty_foreground"))
+    assert "path=dfs_fallback" not in log_line

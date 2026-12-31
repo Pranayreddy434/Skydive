@@ -402,13 +402,19 @@ def create_app(
             request.scope["path"] = path[4:] or "/"
         return await call_next(request)
 
-    # Enforce Host/Origin validation + random local token on REST endpoints
+    # Serve the compiled production Angular frontend directly if built (works inside PyInstaller too)
+    dist_dir = resolve_frontend_dist_dir()
+    static_dir_arg = dist_dir if dist_dir.exists() and (dist_dir / "index.html").exists() else None
+
+    # Enforce Host/Origin validation + random local token on EVERY route by default.
+    # Only /health and the built frontend's static files are allowed without a token.
     app.add_middleware(
         LocalAuthMiddleware,
         token=auth_token,
         allowed_hosts=cfg.allowed_host_list,
         allowed_origins=cfg.allowed_origin_list,
-        public_paths=("/health", "/docs", "/openapi.json", "/redoc"),
+        public_paths=("/health",),
+        static_dir=static_dir_arg,
     )
 
     def _stop_running_tasks() -> int:
@@ -922,9 +928,8 @@ def create_app(
         finally:
             await ws_manager.disconnect(ws)
 
-    # Serve the compiled production Angular frontend directly if built (works inside PyInstaller too)
-    dist_dir = resolve_frontend_dist_dir()
-    if dist_dir.exists() and (dist_dir / "index.html").exists():
+    # Mount SPA route when the production Angular bundle exists
+    if static_dir_arg is not None:
         reserved_prefixes = ("health", "settings", "setup", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)

@@ -137,6 +137,7 @@ class LocalAuthMiddleware:
         allowed_hosts: Iterable[str] = DEFAULT_ALLOWED_HOSTS,
         allowed_origins: Iterable[str] = DEFAULT_ALLOWED_ORIGINS,
         public_paths: Iterable[str] = ("/health",),
+        static_dir: Path | str | None = None,
         allow_spa_paths: bool = False,
         require_token_on_all_paths: bool = False,
     ) -> None:
@@ -145,18 +146,31 @@ class LocalAuthMiddleware:
         self.allowed_hosts = tuple(allowed_hosts)
         self.allowed_origins = tuple(allowed_origins)
         self.public_paths = set(public_paths)
+        self.static_dir = Path(static_dir).resolve() if static_dir is not None else None
         self.allow_spa_paths = allow_spa_paths
         self.require_token_on_all_paths = require_token_on_all_paths
 
-    def _is_protected_api_path(self, path: str) -> bool:
+    def _is_frontend_static_request(self, path: str, method: str) -> bool:
+        """Allow only GET/HEAD requests for `/` and real files inside the built frontend dir."""
+        if method not in {"GET", "HEAD"} or self.static_dir is None:
+            return False
+        if path in {"/", "/index.html"}:
+            return (self.static_dir / "index.html").is_file()
+        rel = path.lstrip("/")
+        if not rel or ".." in rel:
+            return False
+        candidate = (self.static_dir / rel).resolve()
+        return self.static_dir in candidate.parents and candidate.is_file()
+
+    def _is_protected_api_path(self, path: str, method: str = "GET") -> bool:
+        """Default-deny: require the local auth token on every route unless explicitly public."""
         if self.require_token_on_all_paths:
             return True
         if path in self.public_paths:
             return False
-        if path.startswith("/api/"):
-            return True
-        api_prefixes = ("/tasks", "/settings", "/transcribe", "/mcp")
-        return any(path == p or path.startswith(p + "/") for p in api_prefixes)
+        if self._is_frontend_static_request(path, method):
+            return False
+        return True
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
@@ -188,9 +202,10 @@ class LocalAuthMiddleware:
             return
 
         # 3. Token validation on protected routes (REST + MCP HTTP; WS validates in route or here)
-        if scope_type == "http" and self._is_protected_api_path(path):
+        method = scope.get("method", "GET").upper()
+        if scope_type == "http" and self._is_protected_api_path(path, method):
             # Allow OPTIONS preflight only if Origin was already validated above
-            if scope.get("method", "").upper() == "OPTIONS":
+            if method == "OPTIONS":
                 await self.app(scope, receive, send)
                 return
             candidate = extract_token_from_headers(headers) or extract_cookie_token(headers)
