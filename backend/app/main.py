@@ -399,6 +399,7 @@ def create_app(
     async def strip_api_prefix(request: Request, call_next):
         path = request.scope.get("path", "")
         if path.startswith("/api/"):
+            request.scope["voicedesk_is_api_prefix"] = True
             request.scope["path"] = path[4:] or "/"
         return await call_next(request)
 
@@ -407,7 +408,8 @@ def create_app(
     static_dir_arg = dist_dir if dist_dir.exists() and (dist_dir / "index.html").exists() else None
 
     # Enforce Host/Origin validation + random local token on EVERY route by default.
-    # Only /health and the built frontend's static files are allowed without a token.
+    # Only /health, frontend static files, and browser HTML navigations to SPA routes
+    # (/, /history, /settings) are allowed without a token.
     app.add_middleware(
         LocalAuthMiddleware,
         token=auth_token,
@@ -415,6 +417,7 @@ def create_app(
         allowed_origins=cfg.allowed_origin_list,
         public_paths=("/health",),
         static_dir=static_dir_arg,
+        spa_routes=("/", "/history", "/settings") if static_dir_arg is not None else (),
     )
 
     def _stop_running_tasks() -> int:
@@ -450,8 +453,28 @@ def create_app(
             ),
         }
 
+    def _spa_index_response() -> FileResponse:
+        assert static_dir_arg is not None
+        resp = FileResponse(static_dir_arg / "index.html")
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=auth_token,
+            httponly=True,
+            samesite="strict",
+            secure=False,
+            path="/",
+        )
+        return resp
+
     @app.get("/settings")
-    async def get_runtime_settings() -> dict[str, Any]:
+    async def get_runtime_settings(request: Request) -> Any:
+        # Handle clash between the Angular /settings page and the GET /settings JSON API:
+        # direct browser HTML navigations receive index.html; API calls (/api/settings or
+        # non-HTML Accept headers) remain protected and return JSON.
+        accept = request.headers.get("accept", "").lower()
+        is_api_prefix = bool(request.scope.get("voicedesk_is_api_prefix"))
+        if static_dir_arg is not None and not is_api_prefix and "text/html" in accept:
+            return _spa_index_response()
         return runtime.to_public_dict(cfg)
 
     @app.patch("/settings")
@@ -941,16 +964,7 @@ def create_app(
                 return FileResponse(candidate)
             # Set HttpOnly SameSite=Strict cookie on the local SPA entry page so the
             # standalone desktop window authenticates seamlessly with zero manual copy-paste.
-            resp = FileResponse(dist_dir / "index.html")
-            resp.set_cookie(
-                key=AUTH_COOKIE_NAME,
-                value=auth_token,
-                httponly=True,
-                samesite="strict",
-                secure=False,
-                path="/",
-            )
-            return resp
+            return _spa_index_response()
 
     return app
 

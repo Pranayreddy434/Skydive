@@ -167,3 +167,49 @@ def test_every_registered_route_requires_token_except_health_and_static(tmp_path
         # Confirm built frontend index.html (when present) is served without a token
         assert client.get("/").status_code in {200, 401}
     assert checked >= 15
+
+
+def test_spa_routes_serve_index_html_while_api_stays_protected(tmp_path: Path):
+    """Browser HTML loads of /, /history, /settings serve index.html without a token;
+    all API requests (including /settings JSON and /api/settings) stay 401 without a token.
+    """
+    token = "super-secret-local-token-123456"
+    app = _make_secured_app(tmp_path, token=token)
+    html_headers = {"Accept": "text/html,application/xhtml+xml"}
+    with TestClient(app) as client:
+        # 1. Browser navigations to SPA routes return index.html and set auth cookie
+        for spa_path in ("/", "/history", "/settings"):
+            r = client.get(spa_path, headers=html_headers)
+            assert r.status_code == 200, f"GET {spa_path} (HTML) returned {r.status_code}"
+            assert "text/html" in r.headers.get("content-type", "")
+            assert "<app-root>" in r.text
+            assert "voicedesk_token=" in r.headers.get("set-cookie", "")
+
+        # 2. Clear cookies so subsequent requests are strictly unauthenticated
+        client.cookies.clear()
+
+        # 3. API requests to /settings and /api/settings stay protected (401)
+        assert client.get("/settings", headers={"Accept": "application/json"}).status_code == 401
+        assert client.get("/settings", headers={"Accept": "*/*"}).status_code == 401
+        assert client.get("/api/settings", headers=html_headers).status_code == 401
+        assert client.patch("/settings", json={}, headers=html_headers).status_code == 401
+
+        # 4. Non-SPA API routes remain 401 even if caller spoofs Accept: text/html
+        for api_path in ("/tasks", "/routines", "/spend", "/docs", "/openapi.json", "/history"):
+            hdrs = {"Accept": "application/json"} if api_path == "/history" else html_headers
+            assert client.get(api_path, headers=hdrs).status_code == 401, f"{api_path} should be 401"
+
+        # 5. Authenticated /api/settings with Accept: text/html still returns JSON (never HTML!)
+        auth_hdrs = {**html_headers, "X-VoiceDesk-Token": token}
+        r_api = client.get("/api/settings", headers=auth_hdrs)
+        assert r_api.status_code == 200
+        assert "application/json" in r_api.headers.get("content-type", "")
+        assert "executor" in r_api.json()
+
+        # 6. Authenticated /settings with Accept: application/json returns JSON
+        r_json = client.get(
+            "/settings",
+            headers={"Accept": "application/json", "X-VoiceDesk-Token": token},
+        )
+        assert r_json.status_code == 200
+        assert "application/json" in r_json.headers.get("content-type", "")

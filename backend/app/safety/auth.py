@@ -138,6 +138,7 @@ class LocalAuthMiddleware:
         allowed_origins: Iterable[str] = DEFAULT_ALLOWED_ORIGINS,
         public_paths: Iterable[str] = ("/health",),
         static_dir: Path | str | None = None,
+        spa_routes: Iterable[str] = (),
         allow_spa_paths: bool = False,
         require_token_on_all_paths: bool = False,
     ) -> None:
@@ -147,28 +148,40 @@ class LocalAuthMiddleware:
         self.allowed_origins = tuple(allowed_origins)
         self.public_paths = set(public_paths)
         self.static_dir = Path(static_dir).resolve() if static_dir is not None else None
+        self.spa_routes = {
+            (r.rstrip("/") or "/") for r in spa_routes if r and r.strip()
+        }
         self.allow_spa_paths = allow_spa_paths
         self.require_token_on_all_paths = require_token_on_all_paths
 
-    def _is_frontend_static_request(self, path: str, method: str) -> bool:
-        """Allow only GET/HEAD requests for `/` and real files inside the built frontend dir."""
+    def _is_frontend_static_request(self, path: str, method: str, headers: Headers) -> bool:
+        """Allow GET/HEAD for real frontend static files and browser HTML loads of SPA routes."""
         if method not in {"GET", "HEAD"} or self.static_dir is None:
             return False
         if path in {"/", "/index.html"}:
             return (self.static_dir / "index.html").is_file()
+        # Never treat /api/* paths as frontend page loads
+        if path.startswith("/api/"):
+            return False
+        # Allow browser document navigations (Accept: text/html) to registered SPA routes
+        norm_path = path.rstrip("/") or "/"
+        if norm_path in self.spa_routes:
+            accept = headers.get("accept", "").lower()
+            if "text/html" in accept and (self.static_dir / "index.html").is_file():
+                return True
         rel = path.lstrip("/")
         if not rel or ".." in rel:
             return False
         candidate = (self.static_dir / rel).resolve()
         return self.static_dir in candidate.parents and candidate.is_file()
 
-    def _is_protected_api_path(self, path: str, method: str = "GET") -> bool:
+    def _is_protected_api_path(self, path: str, method: str = "GET", headers: Headers | None = None) -> bool:
         """Default-deny: require the local auth token on every route unless explicitly public."""
         if self.require_token_on_all_paths:
             return True
         if path in self.public_paths:
             return False
-        if self._is_frontend_static_request(path, method):
+        if headers is not None and self._is_frontend_static_request(path, method, headers):
             return False
         return True
 
@@ -203,7 +216,7 @@ class LocalAuthMiddleware:
 
         # 3. Token validation on protected routes (REST + MCP HTTP; WS validates in route or here)
         method = scope.get("method", "GET").upper()
-        if scope_type == "http" and self._is_protected_api_path(path, method):
+        if scope_type == "http" and self._is_protected_api_path(path, method, headers):
             # Allow OPTIONS preflight only if Origin was already validated above
             if method == "OPTIONS":
                 await self.app(scope, receive, send)
