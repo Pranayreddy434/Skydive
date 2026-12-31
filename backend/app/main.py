@@ -427,7 +427,7 @@ def create_app(
         token=auth_token,
         allowed_hosts=cfg.allowed_host_list,
         allowed_origins=cfg.allowed_origin_list,
-        public_paths=("/health",),
+        public_paths=("/health", "/auth/exchange", "/api/auth/exchange"),
         static_dir=static_dir_arg,
         spa_routes=("/", "/history", "/settings") if static_dir_arg is not None else (),
     )
@@ -464,6 +464,32 @@ def create_app(
                 if t.status in {"queued", "running", "waiting_confirmation"}
             ),
         }
+
+    @app.post("/auth/exchange")
+    async def exchange_launch_code(request: Request) -> JSONResponse:
+        """Exchange a single-use launch code for the HttpOnly auth cookie (used by dev proxy too)."""
+        code = ""
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                code = str(body.get("code") or "").strip()
+        except Exception:
+            code = ""
+        if not launch_codes.consume(code):
+            return JSONResponse(
+                {"detail": "Invalid or expired launch code."},
+                status_code=401,
+            )
+        resp = JSONResponse({"authenticated": True})
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=auth_token,
+            httponly=True,
+            samesite="strict",
+            secure=False,
+            path="/",
+        )
+        return resp
 
     def _spa_index_response(request: Request) -> Any:
         assert static_dir_arg is not None
@@ -983,7 +1009,7 @@ def create_app(
 
     # Mount SPA route when the production Angular bundle exists
     if static_dir_arg is not None:
-        reserved_prefixes = ("health", "settings", "setup", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
+        reserved_prefixes = ("health", "auth/", "settings", "setup", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str, request: Request):

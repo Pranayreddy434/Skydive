@@ -44,14 +44,11 @@ function Open-VoiceDeskWindow([string]$Url) {
 
 $FrontendProc = $null
 $UseFastProd = (-not $Dev) -and (Test-Path $DistIndex)
-$LaunchCode = ""
-if ($UseFastProd) {
-    # Generate a random one-time launch code (passed to backend via env, never logged!)
-    $bytes = New-Object byte[] 24
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $LaunchCode = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
-    $env:VOICEDESK_LAUNCH_CODE = $LaunchCode
-}
+# Always generate a random one-time launch code (works for both Fast and -Dev modes!)
+$bytes = New-Object byte[] 24
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$LaunchCode = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
+$env:VOICEDESK_LAUNCH_CODE = $LaunchCode
 
 Write-Host "==> Starting VoiceDesk backend on http://127.0.0.1:8000 ..." -ForegroundColor Cyan
 $BackendProc = Start-Process `
@@ -73,7 +70,8 @@ if ($UseFastProd) {
         throw "Frontend node_modules not found. Run .\scripts\setup.ps1 first."
     }
     $UiUrl = "http://localhost:4200"
-    $OpenUrl = $UiUrl
+    $OpenUrl = "http://localhost:4200/?launch_code=$LaunchCode"
+    $LaunchCode = ""
     Write-Host "==> Starting Angular dev server on $UiUrl ..." -ForegroundColor Cyan
     $FrontendProc = Start-Process `
         -FilePath "npm.cmd" `

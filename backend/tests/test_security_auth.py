@@ -247,21 +247,42 @@ def test_spa_routes_serve_index_html_while_api_stays_protected(tmp_path: Path):
         assert r_json.status_code == 200
         assert "application/json" in r_json.headers.get("content-type", "")
 
-        # 10. Access log redactor strips launch_code, token, and Bearer values
+        # 10. Access log redactor preserves record.args structure for uvicorn's real AccessFormatter!
+        from uvicorn.logging import AccessFormatter
+
         filt = AccessLogRedactionFilter()
+        fmt = AccessFormatter(fmt='%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
         rec = logging.LogRecord(
             name="uvicorn.access",
             level=logging.INFO,
             pathname=__file__,
             lineno=1,
-            msg='127.0.0.1 - "GET /?launch_code=%s&token=%s HTTP/1.1" 303 Bearer %s',
-            args=(code, token, token),
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("127.0.0.1:54321", "GET", f"/?launch_code={code}&token={token}", "1.1", 303),
             exc_info=None,
         )
-        filt.filter(rec)
-        final_msg = rec.getMessage()
-        assert code not in final_msg
-        assert token not in final_msg
-        assert "launch_code=[REDACTED]" in final_msg
-        assert "token=[REDACTED]" in final_msg
-        assert "Bearer [REDACTED]" in final_msg
+        assert filt.filter(rec) is True
+        assert isinstance(rec.args, tuple) and len(rec.args) == 5
+        formatted = fmt.format(rec)
+        assert code not in formatted
+        assert token not in formatted
+        assert "launch_code=[REDACTED]" in formatted
+        assert "token=[REDACTED]" in formatted
+        assert "303" in formatted
+
+        # 11. POST /auth/exchange (used by run.ps1 -Dev) works once and rejects bad/reused/expired codes
+        client.cookies.clear()
+        assert client.post("/auth/exchange", json={}).status_code == 401
+        assert client.post("/auth/exchange", json={"code": "wrong-code"}).status_code == 401
+        exp_dev = app.state.launch_codes.issue(ttl_seconds=0.0)
+        assert client.post("/auth/exchange", json={"code": exp_dev}).status_code == 401
+
+        dev_code = app.state.launch_codes.issue()
+        ex_ok = client.post("/auth/exchange", json={"code": dev_code})
+        assert ex_ok.status_code == 200
+        assert "voicedesk_token=" in ex_ok.headers.get("set-cookie", "")
+        assert "httponly" in ex_ok.headers.get("set-cookie", "").lower()
+        assert client.get("/api/settings").status_code == 200
+
+        client.cookies.clear()
+        assert client.post("/auth/exchange", json={"code": dev_code}).status_code == 401

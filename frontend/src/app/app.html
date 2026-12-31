@@ -7,6 +7,16 @@
   VoiceDesk · Double-tap <kbd>Esc</kbd> or press <kbd>Ctrl+Alt+Q</kbd> to stop anytime
 </div>
 
+<!-- Clear 401 banner instructing user to restart VoiceDesk -->
+@if (store.authExpired()) {
+  <div class="modal-backdrop">
+    <div class="modal-panel">
+      <h2>Restart VoiceDesk</h2>
+      <p>{{ store.authMessage() || 'Session expired or missing authentication (401). Please restart VoiceDesk.' }}</p>
+    </div>
+  </div>
+}
+
 <!-- First-run Setup & Privacy Notice (frosted glass) -->
 @if (!store.privacyAccepted()) {
   <div class="modal-backdrop">

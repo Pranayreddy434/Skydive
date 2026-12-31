@@ -33,16 +33,32 @@ def redact_sensitive_text(text: str) -> str:
     return _REDACT_BEARER_RE.sub(r"\1[REDACTED]", redacted)
 
 
+def _redact_obj(value: object) -> object:
+    """Recursively redact sensitive strings inside `LogRecord.args` while preserving structure."""
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, tuple):
+        return tuple(_redact_obj(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_obj(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_obj(v) for k, v in value.items()}
+    return value
+
+
 class AccessLogRedactionFilter(logging.Filter):
-    """Prevents launch codes and auth tokens from appearing in uvicorn access logs."""
+    """Prevents launch codes and auth tokens from appearing in uvicorn access logs.
+
+    Preserves the exact structure of `record.args` (e.g. uvicorn AccessFormatter's
+    5-tuple `(client_addr, method, full_path, http_version, status_code)`).
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            formatted = record.getMessage()
-            redacted = redact_sensitive_text(formatted)
-            if redacted != formatted:
-                record.msg = redacted
-                record.args = ()
+            if isinstance(record.msg, str):
+                record.msg = redact_sensitive_text(record.msg)
+            if record.args:
+                record.args = _redact_obj(record.args)  # type: ignore[assignment]
         except Exception:
             pass
         return True

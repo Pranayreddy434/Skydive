@@ -29,6 +29,8 @@ export class VoiceDeskStore {
   readonly lastHighlight = signal<HighlightInfo | null>(null);
   readonly lastCloudPayload = signal<CloudPayloadInfo | null>(null);
   readonly spentTodayUsd = signal<number>(0);
+  readonly authExpired = signal<boolean>(false);
+  readonly authMessage = signal<string>('');
 
   readonly isRunning = computed(() => {
     const s = this.taskStatus();
@@ -45,8 +47,37 @@ export class VoiceDeskStore {
     }
     this.initialized = true;
     this.ws.subscribe((event) => this.handleWsEvent(event));
+    void this.bootstrapAuthAndConnect();
+  }
+
+  private async bootstrapAuthAndConnect(): Promise<void> {
+    // Support `run.ps1 -Dev` (localhost:4200/?launch_code=...): exchange once for cookie
+    // and remove the code from the browser URL bar immediately.
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('launch_code');
+      if (code) {
+        params.delete('launch_code');
+        const qs = params.toString();
+        const clean = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
+        window.history.replaceState({}, '', clean);
+        await this.api.exchangeLaunchCode(code);
+        this.authExpired.set(false);
+        this.authMessage.set('');
+      }
+    } catch {
+      this.markUnauthorized();
+      return;
+    }
     this.ws.connect();
     void this.loadSettings();
+  }
+
+  markUnauthorized(): void {
+    this.authExpired.set(true);
+    this.authMessage.set(
+      'VoiceDesk authentication expired or is missing (401). Please restart VoiceDesk to open a fresh authenticated window.'
+    );
   }
 
   acceptPrivacy(): void {

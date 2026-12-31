@@ -82,6 +82,12 @@ export class VoiceDeskApiService {
     return firstValueFrom(this.http.post<RuntimeSettings>(`${this.baseUrl}/setup`, payload, this.requestOptions()));
   }
 
+  exchangeLaunchCode(code: string): Promise<{ authenticated: boolean }> {
+    return firstValueFrom(
+      this.http.post<{ authenticated: boolean }>(`${this.baseUrl}/auth/exchange`, { code }, this.requestOptions())
+    );
+  }
+
   sendCorrection(taskId: string, text: string): Promise<{ task_id: string; accepted: boolean; text: string }> {
     return firstValueFrom(
       this.http.post<any>(`${this.baseUrl}/tasks/${taskId}/correct`, { text }, this.requestOptions())
