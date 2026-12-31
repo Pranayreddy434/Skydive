@@ -97,10 +97,10 @@ class LLMProvider(ABC):
         *,
         system_prompt: str,
         task: str,
-        latest_screenshot: bytes,
+        latest_screenshot: bytes | None,
         history: list[HistoryItem],
     ) -> AgentTurn:
-        """Choose the next tool call given the task, history, and latest screenshot."""
+        """Choose the next tool call given the task, history, and optional screenshot."""
 
 
 def create_provider(

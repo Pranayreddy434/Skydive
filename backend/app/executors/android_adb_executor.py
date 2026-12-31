@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult
+from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult, WindowSnapshot
 from .windows_executor import compute_scaled_size
 from app.safety.privacy import detect_password_regions_android_xml
 
@@ -152,10 +152,22 @@ def parse_uiautomator_xml(
             area = max(1, (x2 - x1) * (y2 - y1))
             if best_area is None or area < best_area or (area == best_area and name and not (best_info and best_info.name)):
                 best_area = area
-                best_info = ControlInfo(name=name, control_type=cls, source="uiautomator", bounds=bounds)
+                best_info = ControlInfo(
+                    name=name,
+                    control_type=cls,
+                    source="uiautomator",
+                    bounds=bounds,
+                    is_password=node.attrib.get("password", "").lower() == "true",
+                )
         else:
             if node.attrib.get("focused", "").lower() == "true":
-                info = ControlInfo(name=name, control_type=cls, source="uiautomator", bounds=bounds)
+                info = ControlInfo(
+                    name=name,
+                    control_type=cls,
+                    source="uiautomator",
+                    bounds=bounds,
+                    is_password=node.attrib.get("password", "").lower() == "true",
+                )
                 if info.is_identified:
                     return info
                 best_info = best_info or info
@@ -660,4 +672,40 @@ class AndroidAdbExecutor(Executor):
             return detect_password_regions_android_xml(proc.stdout or "")
         except AdbError:
             return []
+
+    def capture_ui_snapshot(self, max_elements: int = 40) -> WindowSnapshot:
+        """Single-pass Android snapshot using one `uiautomator dump /dev/tty` call."""
+        t0 = time.monotonic()
+        active_window = self.get_active_window_title()
+        try:
+            self._ensure_geometry()
+            proc = self._run_adb(["shell", "uiautomator", "dump", "/dev/tty"])
+            raw_xml = proc.stdout or ""
+            elements = parse_uiautomator_elements(
+                raw_xml,
+                self._raw_width,
+                self._raw_height,
+                self._scaled_width,
+                self._scaled_height,
+                max_elements=max_elements,
+            )
+            focused = parse_uiautomator_xml(raw_xml)
+            pw_regions = detect_password_regions_android_xml(raw_xml)
+            return WindowSnapshot(
+                elements=elements,
+                focused_control=focused,
+                password_regions=pw_regions,
+                password_scan_ok=True,
+                active_window=active_window,
+                duration_ms=round((time.monotonic() - t0) * 1000.0, 1),
+            )
+        except AdbError:
+            return WindowSnapshot(
+                elements=[],
+                focused_control=None,
+                password_regions=[],
+                password_scan_ok=False,
+                active_window=active_window,
+                duration_ms=round((time.monotonic() - t0) * 1000.0, 1),
+            )
 

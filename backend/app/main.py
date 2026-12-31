@@ -23,9 +23,11 @@ from app.executors.android_adb_executor import AdbError
 from app.safety import (
     AUTH_COOKIE_NAME,
     AuditLogger,
+    DailySpendTracker,
     GlobalKillSwitch,
     LocalAuthMiddleware,
     SafetyPolicy,
+    estimate_cost_usd,
     extract_cookie_token,
     extract_token_from_headers,
     load_or_create_token,
@@ -76,6 +78,21 @@ class UpdateSettingsRequest(BaseModel):
     push_to_talk: bool | None = None
     privacy_mask_passwords: bool | None = None
     local_only_apps: str | None = None
+    speak_replies: bool | None = None
+    show_me_how: bool | None = None
+    strong_openrouter_model: str | None = None
+    input_cost_per_m: float | None = Field(default=None, ge=0.0)
+    output_cost_per_m: float | None = Field(default=None, ge=0.0)
+    daily_spend_limit_usd: float | None = Field(default=None, ge=0.0)
+    offline_only: bool | None = None
+    screenshot_on_demand: bool | None = None
+    stream_actions: bool | None = None
+
+
+class CorrectionRequest(BaseModel):
+    """Payload for `POST /tasks/{id}/correct`."""
+
+    text: str = Field(..., min_length=1, max_length=1000)
 
 
 class SaveRoutineRequest(BaseModel):
@@ -117,6 +134,15 @@ class RuntimeConfig:
     push_to_talk: bool = False
     privacy_mask_passwords: bool = True
     local_only_apps: str = ""
+    speak_replies: bool = False
+    show_me_how: bool = False
+    strong_openrouter_model: str = ""
+    input_cost_per_m: float = 0.0
+    output_cost_per_m: float = 0.0
+    daily_spend_limit_usd: float = 0.0
+    offline_only: bool = False
+    screenshot_on_demand: bool = True
+    stream_actions: bool = False
 
     @property
     def local_only_app_list(self) -> list[str]:
@@ -160,6 +186,15 @@ class RuntimeConfig:
             "privacy_mask_passwords": self.privacy_mask_passwords,
             "local_only_apps": self.local_only_apps,
             "local_only_app_list": self.local_only_app_list,
+            "speak_replies": self.speak_replies,
+            "show_me_how": self.show_me_how,
+            "strong_openrouter_model": self.strong_openrouter_model,
+            "input_cost_per_m": self.input_cost_per_m,
+            "output_cost_per_m": self.output_cost_per_m,
+            "daily_spend_limit_usd": self.daily_spend_limit_usd,
+            "offline_only": self.offline_only,
+            "screenshot_on_demand": self.screenshot_on_demand,
+            "stream_actions": self.stream_actions,
         }
 
 
@@ -261,9 +296,22 @@ def create_app(
         push_to_talk=cfg.push_to_talk,
         privacy_mask_passwords=cfg.privacy_mask_passwords,
         local_only_apps=cfg.local_only_apps,
+        speak_replies=cfg.speak_replies,
+        show_me_how=cfg.show_me_how,
+        strong_openrouter_model=cfg.strong_openrouter_model,
+        input_cost_per_m=cfg.input_cost_per_m,
+        output_cost_per_m=cfg.output_cost_per_m,
+        daily_spend_limit_usd=cfg.daily_spend_limit_usd,
+        offline_only=cfg.offline_only,
+        screenshot_on_demand=cfg.screenshot_on_demand,
+        stream_actions=cfg.stream_actions,
     )
     routine_store = RoutineStore(cfg.resolved_routines_path)
     history_store = TaskHistoryStore(cfg.resolved_history_path)
+    spend_tracker = DailySpendTracker(
+        cfg.resolved_audit_log_path.parent / "daily_spend.json",
+        daily_limit_usd=cfg.daily_spend_limit_usd,
+    )
 
     recorder = None
     if cfg.record_training_data:
@@ -415,7 +463,37 @@ def create_app(
             runtime.privacy_mask_passwords = body.privacy_mask_passwords
         if body.local_only_apps is not None:
             runtime.local_only_apps = body.local_only_apps.strip()
-        return runtime.to_public_dict(cfg)
+        if body.speak_replies is not None:
+            runtime.speak_replies = body.speak_replies
+        if body.show_me_how is not None:
+            runtime.show_me_how = body.show_me_how
+        if body.strong_openrouter_model is not None:
+            runtime.strong_openrouter_model = body.strong_openrouter_model.strip()
+        if body.input_cost_per_m is not None:
+            runtime.input_cost_per_m = body.input_cost_per_m
+        if body.output_cost_per_m is not None:
+            runtime.output_cost_per_m = body.output_cost_per_m
+        if body.daily_spend_limit_usd is not None:
+            runtime.daily_spend_limit_usd = body.daily_spend_limit_usd
+            spend_tracker.daily_limit_usd = body.daily_spend_limit_usd
+        if body.offline_only is not None:
+            runtime.offline_only = body.offline_only
+        if body.screenshot_on_demand is not None:
+            runtime.screenshot_on_demand = body.screenshot_on_demand
+        if body.stream_actions is not None:
+            runtime.stream_actions = body.stream_actions
+        out = runtime.to_public_dict(cfg)
+        out["spend"] = spend_tracker.summary(daily_limit_usd=runtime.daily_spend_limit_usd)
+        return out
+
+    @app.get("/spend")
+    async def get_spend_summary() -> dict[str, Any]:
+        return spend_tracker.summary(daily_limit_usd=runtime.daily_spend_limit_usd)
+
+    def _make_strong_provider_factory() -> Callable[[], LLMProvider] | None:
+        if not runtime.strong_openrouter_model.strip():
+            return None
+        return lambda: prov_factory("openrouter", runtime.strong_openrouter_model.strip(), cfg)
 
     def _find_task_dict(task_id: str) -> dict[str, Any] | None:
         state = tasks.get(task_id)
@@ -465,8 +543,18 @@ def create_app(
                 )
 
         exec_choice = body.executor or runtime.executor
-        prov_choice = body.provider or runtime.llm_provider
+        prov_choice = body.provider or ("local_hf" if runtime.offline_only else runtime.llm_provider)
         model_choice = runtime.resolve_model(prov_choice, body.model)
+        if runtime.offline_only and prov_choice != "local_hf":
+            raise HTTPException(
+                status_code=400,
+                detail="Offline-only mode is enabled. Disable offline-only mode or use local_hf.",
+            )
+        if prov_choice != "local_hf" and spend_tracker.is_limit_reached(daily_limit_usd=runtime.daily_spend_limit_usd):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily spending limit (${runtime.daily_spend_limit_usd:.2f}) reached.",
+            )
         max_steps = body.max_steps or runtime.max_steps
         max_width = body.screenshot_max_width or runtime.screenshot_max_width
 
@@ -501,6 +589,14 @@ def create_app(
             privacy_mask_passwords=runtime.privacy_mask_passwords,
             local_only_apps=runtime.local_only_app_list,
             local_provider_factory=_make_local_provider_factory(),
+            strong_provider_factory=_make_strong_provider_factory(),
+            screenshot_on_demand=runtime.screenshot_on_demand,
+            stream_actions=runtime.stream_actions,
+            show_me_how=runtime.show_me_how,
+            offline_only=runtime.offline_only,
+            input_cost_per_m=runtime.input_cost_per_m,
+            output_cost_per_m=runtime.output_cost_per_m,
+            spend_tracker=spend_tracker,
         )
 
         tasks[task_id] = state
@@ -509,7 +605,18 @@ def create_app(
         async def _runner() -> TaskState:
             try:
                 res = await loop.run(state)
-                history_store.append(res.to_dict())
+                d = res.to_dict()
+                d["est_cost_usd"] = (
+                    0.0
+                    if res.provider_name == "local_hf"
+                    else estimate_cost_usd(
+                        res.total_usage.input_tokens,
+                        res.total_usage.output_tokens,
+                        input_cost_per_m=runtime.input_cost_per_m,
+                        output_cost_per_m=runtime.output_cost_per_m,
+                    )
+                )
+                history_store.append(d)
                 return res
             finally:
                 active_loops.pop(task_id, None)
@@ -517,6 +624,15 @@ def create_app(
 
         active_handles[task_id] = asyncio.create_task(_runner())
         return state.to_dict()
+
+    @app.post("/tasks/{task_id}/correct")
+    async def correct_task(task_id: str, body: CorrectionRequest) -> dict[str, Any]:
+        """Inject a live spoken/typed correction into a running task."""
+        loop = active_loops.get(task_id)
+        if loop is None:
+            raise HTTPException(status_code=409, detail="Task is not currently running.")
+        loop.inject_correction(body.text)
+        return {"task_id": task_id, "accepted": True, "text": body.text.strip()}
 
     @app.post("/tasks/{task_id}/replay", status_code=202)
     async def replay_task(task_id: str) -> dict[str, Any]:
@@ -767,7 +883,7 @@ def create_app(
     # Serve the compiled production Angular frontend directly if built (22x smaller & much faster!)
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist" / "frontend" / "browser"
     if dist_dir.exists() and (dist_dir / "index.html").exists():
-        reserved_prefixes = ("health", "settings", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
+        reserved_prefixes = ("health", "settings", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):

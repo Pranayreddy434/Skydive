@@ -66,17 +66,18 @@ SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
         "payment_purchase",
         re.compile(
             r"("
-            r"\b(pay|pay\s+now|place\s+(?:your\s+)?order|complete\s+purchase|buy\s+now|"
-            r"proceed\s+to\s+(?:buy|pay|checkout)|checkout|confirm\s+payment|"
-            r"wire\s+transfer|send\s+money|make\s+payment|submit\s+order)\b|"
+            r"\b(pay|pay\s+now|proceed|proceed\s+to\s+(?:buy|pay|checkout)|transfer|upi\s+transfer|"
+            r"place\s+(?:your\s+)?order|complete\s+purchase|buy\s+now|"
+            r"checkout|confirm\s+payment|confirm\s+transfer|"
+            r"wire\s+transfer|send\s+money|make\s+payment|submit\s+order|authorize\s+payment)\b|"
             # Telugu (script + romanised)
-            r"చెల్లించండి|చెల్లించు|ఆర్డర్|కొనుగోలు|కొనండి|\b(chellinchandi|chellinchu|pay\s+cheyandi|pay\s+chey|order\s+pettandi|konandi|konu)\b|"
+            r"చెల్లించండి|చెల్లించు|ఆర్డర్|కొనుగోలు|కొనండి|ట్రాన్స్‌ఫర్|బదిలీ|\b(chellinchandi|chellinchu|pay\s+cheyandi|pay\s+chey|order\s+pettandi|konandi|konu|transfer\s+chey)\b|"
             # Hindi (script + romanised)
-            r"भुगतान|पे\s+करें|ऑर्डर|खरीदें|खरीदो|\b(bhugtan|paise\s+bhejo|pay\s+karo|pay\s+kare|order\s+kare|order\s+karo|order\s+lagao|kharido|kharidein)\b"
+            r"भुगतान|पे\s+करें|ऑर्डर|खरीदें|खरीदो|ट्रांसफर|भेजें\s+पैसे|\b(bhugtan|paise\s+bhejo|pay\s+karo|pay\s+kare|order\s+kare|order\s+karo|order\s+lagao|kharido|kharidein|transfer\s+karo|aage\s+badhein)\b"
             r")",
             re.IGNORECASE,
         ),
-        "This action may make a payment or purchase.",
+        "This action may make a payment, transfer, or purchase.",
     ),
     (
         "password_security",
@@ -123,11 +124,35 @@ _SHOPPING_WINDOW_HINTS = (
     "phonepe",
     "gpay",
     "google pay",
+    "bhim",
+    "upi",
+    "netbanking",
+    "net banking",
+    "neft",
+    "rtgs",
+    "imps",
     "checkout",
     "cart",
     "payment",
     "billing",
+    "wallet",
+    "bank",
 )
+
+# Secret fields VoiceDesk must NEVER type into (passwords, OTPs, UPI PINs, CVV).
+_SECRET_INPUT_RE = re.compile(
+    r"("
+    r"\b(password|passwd|passcode|otp|one[\s\-]?time\s+password|verification\s+code|"
+    r"upi\s*pin|m[\s\-]?pin|atm\s*pin|card\s*pin|security\s+code|cvv|cvc)\b|"
+    r"పాస్‌వర్డ్|ఓటీపీ|పిన్|"
+    r"पासवर्ड|ओटीपी|पिन"
+    r")",
+    re.IGNORECASE,
+)
+
+# State-changing actions in payment/banking contexts that always require confirmation.
+_PAYMENT_STATE_CHANGE_ACTIONS = {"click", "double_click", "click_element", "press_key", "type_text", "drag"}
+_PAYMENT_COMMIT_KEYS = {"enter", "return", "space", " ", "ctrl+enter", "ctrl+return"}
 
 _FILE_MANAGER_WINDOW_HINTS = (
     "file explorer",
@@ -223,11 +248,26 @@ class SafetyPolicy:
 
         control_name = (target_control.name if target_control else "") or ""
         control_type = (target_control.control_type if target_control else "") or ""
+        control_is_password = bool(target_control and target_control.is_password)
         control_identified = bool(target_control and target_control.is_identified)
+
+        # 1b. Hard hand-off rule: NEVER type passwords, OTPs, or UPI PINs!
+        if action_lower == "type_text":
+            secret_blob = f"{control_name} {reason or ''}".strip()
+            if control_is_password or (secret_blob and _SECRET_INPUT_RE.search(secret_blob)):
+                return PolicyDecision(
+                    allowed=False,
+                    blocked=True,
+                    category="secret_handoff",
+                    reason=(
+                        "Handed off to user: VoiceDesk never types passwords, OTPs, or UPI PINs. "
+                        "Please type it directly yourself."
+                    ),
+                )
 
         # 2. Check real control name FIRST (independent of what the model claimed in `reason`)
         if control_name:
-            # Bare "Send" / "Pay" / "Delete" / "Order" inside any UI control label
+            # Bare "Send" / "Pay" / "Proceed" / "Transfer" / "Delete" / "Order" inside any UI control label
             for category, pattern, explanation in SENSITIVE_PATTERNS:
                 if pattern.search(control_name):
                     return self._confirm_or_allow(
@@ -235,6 +275,24 @@ class SafetyPolicy:
                         f"Target control '{control_name}' ({control_type or 'control'}): {explanation}",
                         confirmed,
                     )
+
+        # 2b. Strict payment/banking/shopping context rule: confirm EVERY state-changing
+        # action (including Enter and Space, even if the target control is unreadable).
+        if self._is_shopping_window(active_window) and action_lower in _PAYMENT_STATE_CHANGE_ACTIONS:
+            if action_lower == "press_key":
+                combo = str(params.get("key_or_combo", "")).strip().lower()
+                if combo in _PAYMENT_COMMIT_KEYS or not control_identified:
+                    return self._confirm_or_allow(
+                        "payment_purchase",
+                        f"Pressing '{combo}' inside payment/shopping window '{active_window}' may submit a payment or order.",
+                        confirmed,
+                    )
+            else:
+                return self._confirm_or_allow(
+                    "payment_purchase",
+                    f"Action '{action_lower}' inside payment/shopping window '{active_window}' requires confirmation.",
+                    confirmed,
+                )
 
         # 3. Check key combos & context-sensitive single keys
         if action_lower == "press_key":

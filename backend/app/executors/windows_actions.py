@@ -257,3 +257,55 @@ def maximize_window(title_query: str = "") -> str:
 
     user32.ShowWindow(hwnd, SW_MAXIMIZE)
     return f"Maximized '{title}'."
+
+
+_FOLDER_SHELL_TARGETS = {
+    "downloads": "shell:Downloads",
+    "documents": "shell:Personal",
+    "desktop": "shell:Desktop",
+    "pictures": "shell:My Pictures",
+    "photos": "shell:My Pictures",
+    "music": "shell:My Music",
+    "videos": "shell:My Video",
+}
+
+
+def open_folder(folder_name: str) -> str:
+    """Open a common Windows user folder (Downloads, Documents, Desktop, Pictures, etc.)."""
+    key = folder_name.strip().lower().rstrip("s")
+    target_key = folder_name.strip().lower()
+    if target_key not in _FOLDER_SHELL_TARGETS:
+        target_key = key + "s" if (key + "s") in _FOLDER_SHELL_TARGETS else target_key
+    if target_key not in _FOLDER_SHELL_TARGETS:
+        raise ValueError(f"Unknown folder '{folder_name}'.")
+    target = _FOLDER_SHELL_TARGETS[target_key]
+    if sys.platform != "win32":
+        return f"Simulated opening folder '{target_key}' (non-Windows)."
+    subprocess.Popen(["explorer.exe", target], close_fds=True)
+    return f"Opened {target_key.title()} folder."
+
+
+def adjust_brightness(delta: int = 10) -> str:
+    """Adjust laptop screen brightness by `delta` (-100..100) via Windows WMI."""
+    step = max(-50, min(50, int(delta)))
+    if sys.platform != "win32":
+        return f"Simulated brightness change {step:+d}% (non-Windows)."
+    ps_cmd = (
+        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue; "
+        "if (-not $m) { Write-Output 'UNSUPPORTED'; exit 0 }; "
+        f"$next = [Math]::Max(0, [Math]::Min(100, [int]$m.CurrentBrightness + ({step}))); "
+        "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
+        "Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Timeout = 1; Brightness = $next } | Out-Null; "
+        "Write-Output $next"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    out = (proc.stdout or "").strip()
+    if out == "UNSUPPORTED" or proc.returncode != 0:
+        raise RuntimeError("Brightness adjustment is not supported on this display (external desktop monitor).")
+    return f"Adjusted brightness to {out}%."

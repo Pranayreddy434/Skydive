@@ -55,10 +55,29 @@ export class VoiceDeskApiService {
         | 'push_to_talk'
         | 'privacy_mask_passwords'
         | 'local_only_apps'
+        | 'speak_replies'
+        | 'show_me_how'
+        | 'strong_openrouter_model'
+        | 'input_cost_per_m'
+        | 'output_cost_per_m'
+        | 'daily_spend_limit_usd'
+        | 'offline_only'
+        | 'screenshot_on_demand'
+        | 'stream_actions'
       >
     >
   ): Promise<RuntimeSettings> {
     return firstValueFrom(this.http.patch<RuntimeSettings>(`${this.baseUrl}/settings`, patch, this.requestOptions()));
+  }
+
+  getSpend(): Promise<{ spent_today_usd: number; daily_limit_usd: number; limit_reached: boolean }> {
+    return firstValueFrom(this.http.get<any>(`${this.baseUrl}/spend`, this.requestOptions()));
+  }
+
+  sendCorrection(taskId: string, text: string): Promise<{ task_id: string; accepted: boolean; text: string }> {
+    return firstValueFrom(
+      this.http.post<any>(`${this.baseUrl}/tasks/${taskId}/correct`, { text }, this.requestOptions())
+    );
   }
 
   listTasks(): Promise<TaskState[]> {

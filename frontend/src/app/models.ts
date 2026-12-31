@@ -44,9 +44,29 @@ export interface StepRecord {
   input_tokens: number;
   output_tokens: number;
   duration_ms?: number;
+  stage_timings_ms?: Record<string, number>;
   target_control_name?: string;
   target_control_type?: string;
   undo?: UndoInfo;
+}
+
+export interface HighlightInfo {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label: string;
+  show_only?: boolean;
+}
+
+export interface CloudPayloadInfo {
+  step: number;
+  provider: string;
+  model: string;
+  sending_screenshot: boolean;
+  controls_count: number;
+  active_window: string;
+  passwords_masked: number;
 }
 
 export interface PendingConfirmation {
@@ -72,6 +92,7 @@ export interface TaskState {
   created_at: string;
   finished_at: string;
   token_usage: TokenUsage;
+  est_cost_usd?: number;
   pending_confirmation: PendingConfirmation | null;
   steps: StepRecord[];
 }
@@ -98,6 +119,15 @@ export interface RuntimeSettings {
   privacy_mask_passwords?: boolean;
   local_only_apps?: string;
   local_only_app_list?: string[];
+  speak_replies?: boolean;
+  show_me_how?: boolean;
+  strong_openrouter_model?: string;
+  input_cost_per_m?: number;
+  output_cost_per_m?: number;
+  daily_spend_limit_usd?: number;
+  offline_only?: boolean;
+  screenshot_on_demand?: boolean;
+  stream_actions?: boolean;
 }
 
 export interface WsEvent {
@@ -109,6 +139,8 @@ export interface WsEvent {
     | 'screenshot'
     | 'action'
     | 'confirmation_request'
+    | 'highlight'
+    | 'cloud_payload'
     | 'done'
     | 'error';
   task_id?: string;
@@ -118,6 +150,16 @@ export interface WsEvent {
   step?: number;
   width?: number;
   height?: number;
+  x?: number;
+  y?: number;
+  label?: string;
+  show_only?: boolean;
+  provider?: string;
+  model?: string;
+  sending_screenshot?: boolean;
+  controls_count?: number;
+  active_window?: string;
+  passwords_masked?: number;
   thumbnail?: string;
   action?: string;
   args?: Record<string, unknown>;

@@ -83,6 +83,7 @@ class StepRecord:
     duration_ms: float = 0.0
     target_control_name: str = ""
     target_control_type: str = ""
+    stage_timings_ms: dict[str, float] = field(default_factory=dict)
     undo: dict[str, Any] = field(default_factory=lambda: {"undoable": False, "label": "Not undoable"})
 
 
@@ -142,6 +143,7 @@ class TaskState:
                     "duration_ms": round(s.duration_ms, 1),
                     "target_control_name": s.target_control_name,
                     "target_control_type": s.target_control_type,
+                    "stage_timings_ms": s.stage_timings_ms,
                     "undo": s.undo,
                 }
                 for s in self.steps
@@ -181,6 +183,14 @@ class AgentLoop:
         privacy_mask_passwords: bool = True,
         local_only_apps: list[str] | None = None,
         local_provider_factory: Callable[[], LLMProvider] | None = None,
+        strong_provider_factory: Callable[[], LLMProvider] | None = None,
+        screenshot_on_demand: bool = True,
+        stream_actions: bool = False,
+        show_me_how: bool = False,
+        offline_only: bool = False,
+        input_cost_per_m: float = 0.0,
+        output_cost_per_m: float = 0.0,
+        spend_tracker: Any | None = None,
     ) -> None:
         self.executor = executor
         self.provider = provider
@@ -198,11 +208,27 @@ class AgentLoop:
         self.local_only_apps = list(local_only_apps or [])
         self._local_provider_factory = local_provider_factory
         self._local_provider_instance: LLMProvider | None = None
+        self._strong_provider_factory = strong_provider_factory
+        self._strong_provider_instance: LLMProvider | None = None
+        self.screenshot_on_demand = screenshot_on_demand
+        self.stream_actions = stream_actions
+        self.show_me_how = show_me_how
+        self.offline_only = offline_only
+        self.input_cost_per_m = max(0.0, float(input_cost_per_m))
+        self.output_cost_per_m = max(0.0, float(output_cost_per_m))
+        self._spend_tracker = spend_tracker
 
         self._stop_event = asyncio.Event()
         self._confirm_event = asyncio.Event()
         self._confirm_result: bool | None = None
         self._pending_confirm_id: str | None = None
+        self._pending_corrections: list[str] = []
+
+    def inject_correction(self, text: str) -> None:
+        """Accept a live user correction while a task is running (e.g. 'no, the other file')."""
+        cleaned = (text or "").strip()
+        if cleaned:
+            self._pending_corrections.append(cleaned)
 
     def request_stop(self) -> None:
         """Signal the loop to abort immediately (even while awaiting confirmation)."""
@@ -238,7 +264,7 @@ class AgentLoop:
         provider: LLMProvider | None = None,
         system_prompt: str,
         task: str,
-        screenshot_bytes: bytes,
+        screenshot_bytes: bytes | None,
         history: list[HistoryItem],
     ) -> AgentTurn:
         """Call the LLM provider with exponential backoff on rate limits / transient errors."""
@@ -248,6 +274,13 @@ class AgentLoop:
             if self._stop_event.is_set():
                 raise asyncio.CancelledError("Task stopped by user")
             try:
+                if self.stream_actions and hasattr(active_provider, "stream_next_action"):
+                    return await active_provider.stream_next_action(
+                        system_prompt=system_prompt,
+                        task=task,
+                        latest_screenshot=screenshot_bytes,
+                        history=history,
+                    )
                 return await active_provider.next_action(
                     system_prompt=system_prompt,
                     task=task,
@@ -384,6 +417,16 @@ class AgentLoop:
                 windows_actions.maximize_window, str(args.get("title_query", ""))
             )
 
+        if action_name == "open_folder":
+            return await asyncio.to_thread(
+                windows_actions.open_folder, str(args.get("folder", "downloads"))
+            )
+
+        if action_name == "adjust_brightness":
+            return await asyncio.to_thread(
+                windows_actions.adjust_brightness, int(args.get("delta", 10))
+            )
+
         raise ValueError(f"Unknown action tool '{action_name}'.")
 
     async def _mask_screenshot_if_needed(self, shot: ScreenshotResult) -> ScreenshotResult:
@@ -416,8 +459,68 @@ class AgentLoop:
             raw_height=shot.raw_height,
         )
 
-    def _select_provider_for_window(self, active_window: str) -> LLMProvider:
-        if not is_local_only_app(active_window, self.local_only_apps):
+    async def _mask_screenshot_with_regions(
+        self,
+        shot: ScreenshotResult,
+        regions: list[tuple[int, int, int, int]],
+    ) -> ScreenshotResult:
+        if not self.privacy_mask_passwords or not regions:
+            return shot
+        origin_x, origin_y = 0, 0
+        geo = getattr(self.executor, "geometry", None)
+        if isinstance(geo, tuple) and len(geo) == 4:
+            origin_x, origin_y = int(geo[0]), int(geo[1])
+        masked = await asyncio.to_thread(
+            mask_image_regions,
+            shot.image_bytes,
+            regions,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            raw_width=shot.raw_width,
+            raw_height=shot.raw_height,
+        )
+        return ScreenshotResult(
+            image_bytes=masked,
+            width=shot.width,
+            height=shot.height,
+            raw_width=shot.raw_width,
+            raw_height=shot.raw_height,
+        )
+
+    def _should_send_screenshot(
+        self,
+        *,
+        elements: list[IndexedElement],
+        step_provider: LLMProvider,
+        force_screenshot: bool,
+        last_step_failed: bool,
+    ) -> bool:
+        """Send pixels only when the control list is insufficient (saves speed & tokens)."""
+        if not self.screenshot_on_demand or force_screenshot or last_step_failed:
+            return True
+        if step_provider.provider_name == "local_hf":
+            return True
+        if self.executor.name != "windows":
+            return True
+        labeled = [el for el in elements if el.name.strip()]
+        return len(labeled) < 3
+
+    def _select_provider_for_window(
+        self,
+        active_window: str,
+        *,
+        force_local_reason: str = "",
+        escalate_strong: bool = False,
+    ) -> LLMProvider:
+        if self.offline_only and not force_local_reason:
+            force_local_reason = "Offline-only mode is enabled; using local_hf model only."
+        needs_local = bool(force_local_reason) or is_local_only_app(active_window, self.local_only_apps)
+        if not needs_local:
+            # Phase 4 Step 19: use cheap model first, stronger model only after failure
+            if escalate_strong and self._strong_provider_factory is not None:
+                if self._strong_provider_instance is None:
+                    self._strong_provider_instance = self._strong_provider_factory()
+                return self._strong_provider_instance
             return self.provider
         if self.provider.provider_name == "local_hf":
             return self.provider
@@ -425,10 +528,11 @@ class AgentLoop:
             if self._local_provider_instance is None:
                 self._local_provider_instance = self._local_provider_factory()
             return self._local_provider_instance
-        raise LLMError(
+        reason = force_local_reason or (
             f"Privacy mode blocked cloud call: window '{active_window}' is configured as local-only "
             "and no local_hf model is configured."
         )
+        raise LLMError(reason)
 
     async def _verify_routine_target(self, step_action: str, step_args: dict[str, Any], target_name: str) -> tuple[bool, Any]:
         """Verify that a saved routine step's target control is still present on screen."""
@@ -701,11 +805,33 @@ class AgentLoop:
                 return state
 
             step_num = 1
+            force_screenshot = False
+            last_step_failed = False
+            consecutive_failures = 0
             while step_num <= self.max_steps:
                 if self._stop_event.is_set():
                     state.status = "stopped"
                     state.summary = "Stopped by user."
                     break
+
+                # Phase 3 Step 15: apply live user corrections injected mid-task
+                while self._pending_corrections:
+                    corr = self._pending_corrections.pop(0)
+                    history.append(
+                        HistoryItem(
+                            step=step_num,
+                            action_name="user_correction",
+                            action_args={"text": corr},
+                            result_text=f"USER CORRECTION (follow this now): {corr}",
+                        )
+                    )
+                    await self._emit("transcript", state.task_id, text=f"Correction: {corr}")
+                    force_screenshot = True
+
+                # Phase 4 Step 20: enforce daily spend limit before any paid cloud call
+                if self._spend_tracker is not None and self.provider.provider_name != "local_hf":
+                    if self._spend_tracker.is_limit_reached():
+                        raise LLMError("Daily API spending limit reached. Increase the limit in Settings or switch to local_hf.")
 
                 elapsed = time.monotonic() - start_time
                 if elapsed >= self.max_duration_seconds:
@@ -715,47 +841,136 @@ class AgentLoop:
                     break
 
                 turn_t0 = time.monotonic()
+                stage_ms: dict[str, float] = {
+                    "screenshot": 0.0,
+                    "control_list": 0.0,
+                    "masking": 0.0,
+                    "inspection": 0.0,
+                    "model_call": 0.0,
+                    "action": 0.0,
+                }
                 await self._emit("step_started", state.task_id, step=step_num)
 
-                # 1. Capture screenshot (with password-field redaction!) + numbered controls list
-                raw_shot = await asyncio.to_thread(self.executor.screenshot)
-                shot = await self._mask_screenshot_if_needed(raw_shot)
-                thumb = await asyncio.to_thread(make_thumbnail_data_url, shot.image_bytes)
-                await self._emit(
-                    "screenshot",
-                    state.task_id,
-                    step=step_num,
-                    width=shot.width,
-                    height=shot.height,
-                    thumbnail=thumb,
-                )
-
+                # 1. Single UI snapshot reused for element listing, safety, and password masking
+                snap_t0 = time.monotonic()
                 try:
-                    elements = await asyncio.to_thread(self.executor.list_elements)
+                    snapshot = await asyncio.to_thread(self.executor.capture_ui_snapshot)
                 except Exception:
-                    logger.debug("Element listing failed", exc_info=True)
-                    elements = []
+                    logger.warning("UI snapshot failed (fail-closed for password detection)", exc_info=True)
+                    from app.executors.base import WindowSnapshot
+
+                    snapshot = WindowSnapshot(
+                        elements=[],
+                        focused_control=None,
+                        password_regions=[],
+                        password_scan_ok=False,
+                        active_window=await asyncio.to_thread(self.executor.get_active_window_title),
+                    )
+                stage_ms["control_list"] = round((time.monotonic() - snap_t0) * 1000.0, 1)
+
+                elements = snapshot.elements
                 element_map: dict[int, IndexedElement] = {el.id: el for el in elements}
                 elements_text = "\n".join(el.format_line() for el in elements)
+                current_window = snapshot.active_window or await asyncio.to_thread(
+                    self.executor.get_active_window_title
+                )
 
-                # 2. Think (respect local-only privacy routing per active window!)
-                current_window = await asyncio.to_thread(self.executor.get_active_window_title)
-                step_provider = self._select_provider_for_window(current_window)
+                # Fail closed if password detection failed and privacy masking is enabled
+                fail_closed_reason = ""
+                if self.privacy_mask_passwords and not snapshot.password_scan_ok:
+                    fail_closed_reason = (
+                        "Privacy mode fail-closed: password-field detection failed; "
+                        "refusing to send an unmasked screenshot to the cloud."
+                    )
+                step_provider = self._select_provider_for_window(
+                    current_window,
+                    force_local_reason=fail_closed_reason,
+                    escalate_strong=(consecutive_failures >= 1),
+                )
+
+                # Decide whether pixels are needed for this turn (screenshot-on-demand)
+                send_pixels = self._should_send_screenshot(
+                    elements=elements,
+                    step_provider=step_provider,
+                    force_screenshot=force_screenshot,
+                    last_step_failed=last_step_failed,
+                )
+                force_screenshot = False
+                last_step_failed = False
+
+                shot: ScreenshotResult | None = None
+                thumb = ""
+                shot_w, shot_h = 1280, 720
+                if send_pixels:
+                    ss_t0 = time.monotonic()
+                    raw_shot = await asyncio.to_thread(self.executor.screenshot)
+                    stage_ms["screenshot"] = round((time.monotonic() - ss_t0) * 1000.0, 1)
+
+                    mask_t0 = time.monotonic()
+                    shot = await self._mask_screenshot_with_regions(raw_shot, snapshot.password_regions)
+                    stage_ms["masking"] = round((time.monotonic() - mask_t0) * 1000.0, 1)
+
+                    shot_w, shot_h = shot.width, shot.height
+                    thumb = await asyncio.to_thread(make_thumbnail_data_url, shot.image_bytes)
+                    await self._emit(
+                        "screenshot",
+                        state.task_id,
+                        step=step_num,
+                        width=shot.width,
+                        height=shot.height,
+                        thumbnail=thumb,
+                    )
+                else:
+                    try:
+                        shot_w, shot_h = await asyncio.to_thread(self.executor.get_screen_size)
+                    except Exception:
+                        pass
+
+                # 2. Think (send masked screenshot only when needed)
                 system_prompt = build_system_prompt(
                     self.executor.name,
-                    shot.width,
-                    shot.height,
+                    shot_w,
+                    shot_h,
                     active_window=current_window,
                     elements_text=elements_text,
                 )
+                # Phase 4 Step 21: disclose payload metadata before cloud calls
+                if step_provider.provider_name != "local_hf":
+                    await self._emit(
+                        "cloud_payload",
+                        state.task_id,
+                        step=step_num,
+                        provider=step_provider.provider_name,
+                        model=step_provider.model,
+                        sending_screenshot=bool(shot is not None),
+                        controls_count=len(elements),
+                        active_window=current_window,
+                        passwords_masked=len(snapshot.password_regions),
+                    )
+                llm_t0 = time.monotonic()
                 turn = await self._call_llm_with_retry(
                     provider=step_provider,
                     system_prompt=system_prompt,
                     task=state.task_text,
-                    screenshot_bytes=shot.image_bytes,
+                    screenshot_bytes=shot.image_bytes if shot is not None else None,
                     history=history,
                 )
+                stage_ms["model_call"] = round((time.monotonic() - llm_t0) * 1000.0, 1)
                 state.total_usage = state.total_usage + turn.usage
+                if (
+                    self._spend_tracker is not None
+                    and step_provider.provider_name != "local_hf"
+                    and (self.input_cost_per_m > 0 or self.output_cost_per_m > 0)
+                ):
+                    from app.safety.cost import estimate_cost_usd
+
+                    turn_cost = estimate_cost_usd(
+                        turn.usage.input_tokens,
+                        turn.usage.output_tokens,
+                        input_cost_per_m=self.input_cost_per_m,
+                        output_cost_per_m=self.output_cost_per_m,
+                    )
+                    self._spend_tracker.add_spend(turn_cost)
 
                 if self._stop_event.is_set():
                     state.status = "stopped"
@@ -789,9 +1004,10 @@ class AgentLoop:
                             action_args={},
                             result_text=f"{err_msg} Please call one valid tool or `done`.",
                             assistant_text=turn.text,
-                            screenshot_bytes=shot.image_bytes,
+                            screenshot_bytes=shot.image_bytes if shot is not None else None,
                         )
                     )
+                    last_step_failed = True
                     trim_history_screenshots(history, self.history_screenshots)
                     await self._emit(
                         "action",
@@ -827,6 +1043,37 @@ class AgentLoop:
                     tool_name = tc.name.strip().lower()
                     args = dict(tc.arguments)
                     reason = str(args.get("reason", "") or args.get("summary", ""))
+
+                    # Allow the model to request pixels on the next turn when controls aren't enough
+                    if tool_name == "request_screenshot":
+                        force_screenshot = True
+                        step_ms = round((time.monotonic() - item_t0) * 1000.0, 1)
+                        rec = StepRecord(
+                            step=step_num,
+                            timestamp=_utc_now(),
+                            action="request_screenshot",
+                            args=args,
+                            reason=reason,
+                            result="Will attach a masked screenshot on the next turn.",
+                            status="ok",
+                            thumbnail=thumb if batch_idx == 0 else "",
+                            input_tokens=item_in_tokens,
+                            output_tokens=item_out_tokens,
+                            duration_ms=step_ms,
+                            stage_timings_ms=dict(stage_ms) if batch_idx == 0 else {},
+                        )
+                        state.steps.append(rec)
+                        history.append(
+                            HistoryItem(
+                                step=step_num,
+                                action_name="request_screenshot",
+                                action_args=args,
+                                result_text="Screenshot requested.",
+                                screenshot_bytes=None,
+                            )
+                        )
+                        step_num += 1
+                        break
 
                     # Done tool ends the loop immediately
                     if tool_name == "done":
@@ -902,7 +1149,7 @@ class AgentLoop:
                                 action_args=args,
                                 result_text=abort_msg,
                                 assistant_text=turn.text if batch_idx == 0 else "",
-                                screenshot_bytes=shot.image_bytes if batch_idx == 0 else None,
+                                screenshot_bytes=shot.image_bytes if (batch_idx == 0 and shot is not None) else None,
                             )
                         )
                         trim_history_screenshots(history, self.history_screenshots)
@@ -939,7 +1186,8 @@ class AgentLoop:
                         step_num += 1
                         break
 
-                    # Resolve click_element(id) to real control metadata and coordinates
+                    # Resolve click_element(id) & reuse snapshot focused_control for keyboard actions
+                    insp_t0 = time.monotonic()
                     eval_action = tool_name
                     eval_args = args
                     target_control = None
@@ -977,10 +1225,15 @@ class AgentLoop:
                         except Exception:
                             target_control = None
                     elif tool_name in {"press_key", "type_text"}:
-                        try:
-                            target_control = await asyncio.to_thread(self.executor.inspect_control)
-                        except Exception:
-                            target_control = None
+                        # Reuse focused control from the single snapshot (zero extra UIA call!)
+                        target_control = snapshot.focused_control
+                        if target_control is None:
+                            try:
+                                target_control = await asyncio.to_thread(self.executor.inspect_control)
+                            except Exception:
+                                target_control = None
+                    item_stage_ms = dict(stage_ms) if batch_idx == 0 else {}
+                    item_stage_ms["inspection"] = round((time.monotonic() - insp_t0) * 1000.0, 1)
 
                     result_text = ""
                     step_status = "ok"
@@ -989,6 +1242,7 @@ class AgentLoop:
                     if missing_element_msg:
                         result_text = missing_element_msg
                         step_status = "error"
+                        last_step_failed = True
                     else:
                         decision = self.policy.evaluate(
                             eval_action,
@@ -1022,19 +1276,101 @@ class AgentLoop:
                                     step_status = "denied"
 
                             if approved:
-                                try:
-                                    result_text = await self._execute_tool(eval_action, eval_args)
-                                    if tool_name == "click_element" and target_control is not None:
-                                        result_text = (
-                                            f"Clicked element [{eval_args['element_id']}] "
-                                            f"'{target_control.name}' at ({eval_args['x']}, {eval_args['y']})."
+                                # Re-check the real target right before a risky action executes
+                                if (
+                                    decision.requires_confirmation
+                                    and eval_action in {"click", "double_click"}
+                                    and "x" in eval_args
+                                    and "y" in eval_args
+                                ):
+                                    try:
+                                        fresh_ctrl = await asyncio.to_thread(
+                                            self.executor.inspect_control,
+                                            int(eval_args["x"]),
+                                            int(eval_args["y"]),
                                         )
-                                except (KeyError, ValueError, TypeError) as exc:
-                                    result_text = f"Invalid action arguments: {exc}"
-                                    step_status = "error"
-                                except Exception as exc:
-                                    result_text = f"Action failed: {exc}"
-                                    step_status = "error"
+                                        if fresh_ctrl is not None:
+                                            target_control = fresh_ctrl
+                                            recheck = self.policy.evaluate(
+                                                eval_action,
+                                                eval_args,
+                                                active_window=active_window,
+                                                reason=reason,
+                                                confirmed=True,
+                                                target_control=fresh_ctrl,
+                                            )
+                                            if recheck.blocked:
+                                                result_text = f"BLOCKED on re-check: {recheck.reason}"
+                                                step_status = "blocked"
+                                    except Exception:
+                                        pass
+
+                            if approved and step_status == "ok":
+                                # Phase 3 Step 16 & 17: emit highlight before click; "show me how" skips clicking!
+                                if eval_action in {"click", "double_click"} and "x" in eval_args and "y" in eval_args:
+                                    await self._emit(
+                                        "highlight",
+                                        state.task_id,
+                                        step=step_num,
+                                        x=int(eval_args["x"]),
+                                        y=int(eval_args["y"]),
+                                        width=shot_w,
+                                        height=shot_h,
+                                        label=str((target_control.name if target_control else "") or reason),
+                                        show_only=self.show_me_how,
+                                    )
+                                if self.show_me_how and eval_action in {"click", "double_click", "type_text", "press_key", "drag"}:
+                                    result_text = f"Show-me mode: pointed at {eval_action} ({target_control.name if target_control else reason}) without executing."
+                                    step_status = "ok"
+                                else:
+                                    act_t0 = time.monotonic()
+                                    try:
+                                        result_text = await self._execute_tool(eval_action, eval_args)
+                                        if tool_name == "click_element" and target_control is not None:
+                                            result_text = (
+                                                f"Clicked element [{eval_args['element_id']}] "
+                                                f"'{target_control.name}' at ({eval_args['x']}, {eval_args['y']})."
+                                            )
+                                    except (KeyError, ValueError, TypeError) as exc:
+                                        result_text = f"Invalid action arguments: {exc}"
+                                        step_status = "error"
+                                        last_step_failed = True
+                                    except Exception as exc:
+                                        result_text = f"Action failed: {exc}"
+                                        step_status = "error"
+                                        last_step_failed = True
+                                    item_stage_ms["action"] = round((time.monotonic() - act_t0) * 1000.0, 1)
+
+                                    # Phase 2 Step 8: verify expected change for window-changing actions
+                                    if step_status == "ok" and eval_action in WINDOW_CHANGING_ACTIONS:
+                                        after_win = await asyncio.to_thread(self.executor.get_active_window_title)
+                                        if after_win and after_win != active_window:
+                                            result_text += f" [Verified: active window is now '{after_win}'.]"
+                                        elif eval_action in {"focus_window", "minimize_window", "maximize_window"}:
+                                            result_text += " [Check: active window title did not change.]"
+
+                    # Phase 2 Step 9: try ONE alternative method on failure, then ask the user
+                    if step_status == "error":
+                        consecutive_failures += 1
+                        if consecutive_failures == 1:
+                            result_text += " [Hint: Try one alternative method before repeating.]"
+                        elif consecutive_failures >= 2:
+                            ask_ok = await self._wait_for_confirmation(
+                                state,
+                                step_num,
+                                tool_name,
+                                args,
+                                f"Action failed twice ({result_text}). Approve to keep trying, or Deny to stop and take over.",
+                                "retry_needed",
+                            )
+                            if not ask_ok or self._stop_event.is_set():
+                                state.status = "stopped"
+                                state.summary = "Paused after repeated failures so you can take over."
+                                stop_task = True
+                                break
+                            consecutive_failures = 0
+                    elif step_status == "ok":
+                        consecutive_failures = 0
 
                     step_ms = round((time.monotonic() - item_t0) * 1000.0, 1)
                     self.audit_logger.record(
@@ -1049,6 +1385,7 @@ class AgentLoop:
                         error=result_text if step_status == "error" else "",
                         extra={
                             "duration_ms": step_ms,
+                            "stage_timings_ms": item_stage_ms,
                             "input_tokens": item_in_tokens,
                             "output_tokens": item_out_tokens,
                             "batch_index": batch_idx,
@@ -1078,10 +1415,11 @@ class AgentLoop:
                         duration_ms=step_ms,
                         target_control_name=target_control.name if target_control else "",
                         target_control_type=target_control.control_type if target_control else "",
+                        stage_timings_ms=item_stage_ms,
                         undo=undo_info,
                     )
                     state.steps.append(rec)
-                    if self._training_recorder is not None:
+                    if self._training_recorder is not None and shot is not None:
                         try:
                             hist_summary = [
                                 {"step": h.step, "action": h.action_name, "args": h.action_args, "result": h.result_text}
@@ -1112,7 +1450,7 @@ class AgentLoop:
                             action_args=args,
                             result_text=result_text,
                             assistant_text=turn.text if batch_idx == 0 else "",
-                            screenshot_bytes=shot.image_bytes if batch_idx == 0 else None,
+                            screenshot_bytes=shot.image_bytes if (batch_idx == 0 and shot is not None) else None,
                         )
                     )
                     trim_history_screenshots(history, self.history_screenshots)
@@ -1128,6 +1466,7 @@ class AgentLoop:
                         result=result_text,
                         status=step_status,
                         duration_ms=step_ms,
+                        stage_timings_ms=item_stage_ms,
                         undo=undo_info,
                         step_tokens={
                             "input_tokens": item_in_tokens,

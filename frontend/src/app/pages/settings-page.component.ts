@@ -138,6 +138,58 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
             <input type="checkbox" name="privacyMaskPasswords" [(ngModel)]="privacyMaskPasswords" />
             <span>Mask password fields before screenshots leave PC</span>
           </label>
+          <label class="check-row">
+            <input type="checkbox" name="offlineOnly" [(ngModel)]="offlineOnly" />
+            <span>Offline-only mode (never call cloud models)</span>
+          </label>
+        </label>
+
+        <label class="field">
+          <span>Assistant Modes</span>
+          <label class="check-row">
+            <input type="checkbox" name="speakReplies" [(ngModel)]="speakReplies" />
+            <span>Speak replies &amp; confirmation questions aloud (TTS)</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" name="showMeHow" [(ngModel)]="showMeHow" />
+            <span>Show me how mode (point at target without clicking)</span>
+          </label>
+        </label>
+
+        <label class="field">
+          <span>Speed Options</span>
+          <label class="check-row">
+            <input type="checkbox" name="screenshotOnDemand" [(ngModel)]="screenshotOnDemand" />
+            <span>Send screenshot only when control list is not enough</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" name="streamActions" [(ngModel)]="streamActions" />
+            <span>Stream model actions (act on first complete action)</span>
+          </label>
+        </label>
+
+        <label class="field">
+          <span>Strong Fallback Model ID (optional)</span>
+          <input
+            type="text"
+            name="strongOpenrouterModel"
+            [(ngModel)]="strongOpenrouterModel"
+            placeholder="Used only after a failure on the primary model"
+          />
+        </label>
+
+        <label class="field">
+          <span>Daily Spending Limit (USD, 0 = off)</span>
+          <input type="number" name="dailySpendLimitUsd" [(ngModel)]="dailySpendLimitUsd" min="0" step="0.05" />
+          <span class="hint">Spent today: \${{ store.spentTodayUsd() | number:'1.4-4' }}</span>
+        </label>
+
+        <label class="field">
+          <span>Input / Output Price per 1M Tokens ($)</span>
+          <div class="wireless-row">
+            <input type="number" name="inputCostPerM" [(ngModel)]="inputCostPerM" min="0" step="0.01" placeholder="Input $" />
+            <input type="number" name="outputCostPerM" [(ngModel)]="outputCostPerM" min="0" step="0.01" placeholder="Output $" />
+          </div>
         </label>
 
         <label class="field full">
@@ -343,6 +395,15 @@ export class SettingsPageComponent {
   pushToTalk = false;
   privacyMaskPasswords = true;
   localOnlyApps = '';
+  speakReplies = false;
+  showMeHow = false;
+  strongOpenrouterModel = '';
+  inputCostPerM = 0;
+  outputCostPerM = 0;
+  dailySpendLimitUsd = 0;
+  offlineOnly = false;
+  screenshotOnDemand = true;
+  streamActions = false;
 
   adbPairHost = '';
   adbPairCode = '';
@@ -356,6 +417,7 @@ export class SettingsPageComponent {
 
   constructor() {
     void this.store.loadSettings();
+    void this.store.loadSpend();
     effect(() => {
       const s = this.store.settings();
       if (!s) {
@@ -374,6 +436,15 @@ export class SettingsPageComponent {
       this.pushToTalk = Boolean(s.push_to_talk);
       this.privacyMaskPasswords = s.privacy_mask_passwords !== false;
       this.localOnlyApps = s.local_only_apps ?? '';
+      this.speakReplies = Boolean(s.speak_replies);
+      this.showMeHow = Boolean(s.show_me_how);
+      this.strongOpenrouterModel = s.strong_openrouter_model ?? '';
+      this.inputCostPerM = Number(s.input_cost_per_m ?? 0);
+      this.outputCostPerM = Number(s.output_cost_per_m ?? 0);
+      this.dailySpendLimitUsd = Number(s.daily_spend_limit_usd ?? 0);
+      this.offlineOnly = Boolean(s.offline_only);
+      this.screenshotOnDemand = s.screenshot_on_demand !== false;
+      this.streamActions = Boolean(s.stream_actions);
     });
   }
 
@@ -430,6 +501,15 @@ export class SettingsPageComponent {
         push_to_talk: this.pushToTalk,
         privacy_mask_passwords: this.privacyMaskPasswords,
         local_only_apps: this.localOnlyApps.trim(),
+        speak_replies: this.speakReplies,
+        show_me_how: this.showMeHow,
+        strong_openrouter_model: this.strongOpenrouterModel.trim(),
+        input_cost_per_m: Number(this.inputCostPerM),
+        output_cost_per_m: Number(this.outputCostPerM),
+        daily_spend_limit_usd: Number(this.dailySpendLimitUsd),
+        offline_only: this.offlineOnly,
+        screenshot_on_demand: this.screenshotOnDemand,
+        stream_actions: this.streamActions,
       });
       this.savedMessage.set('Settings saved.');
     } catch (err: any) {

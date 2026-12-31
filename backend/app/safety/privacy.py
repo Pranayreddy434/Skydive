@@ -30,57 +30,61 @@ def is_local_only_app(active_window: str, local_only_apps: Iterable[str]) -> boo
     return False
 
 
-def detect_password_regions_uia(timeout: float = 2.0) -> list[tuple[int, int, int, int]]:
-    """Find password input bounding rectangles in the foreground window via Windows UIA."""
-    if sys.platform != "win32":
-        return []
-    ps_script = (
-        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase; "
-        "$fg = [System.Windows.Automation.AutomationElement]::FocusedElement; "
-        "$win = [System.Windows.Automation.AutomationElement]::RootElement; "
-        "if ($null -ne $fg) { "
-        "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; "
-        "  $cur = $fg; while ($null -ne $cur) { $p = $walker.GetParent($cur); "
-        "    if ($null -eq $p -or $p.Current.ClassName -eq '#32769') { $win = $cur; break }; $cur = $p } "
-        "}; "
-        "$cond = New-Object System.Windows.Automation.PropertyCondition("
-        "[System.Windows.Automation.AutomationElement]::IsPasswordProperty, $true); "
-        "$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
-        "$out = @(); "
-        "foreach ($el in $items) { "
-        "  $r = $el.Current.BoundingRectangle; "
-        "  if ($r.Width -gt 2 -and $r.Height -gt 2) { "
-        "    $out += ,@([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom) } "
-        "}; "
-        "$out | ConvertTo-Json -Compress"
-    )
+def detect_password_regions_uia_result(
+    *,
+    uia_module: object | None = None,
+) -> tuple[list[tuple[int, int, int, int]], bool]:
+    """Find password input rects in the foreground window using in-process `uiautomation`.
+
+    Returns `(regions, scan_ok)`:
+    - `scan_ok=True, regions=[]` means the scan succeeded and no password fields exist.
+    - `scan_ok=False, regions=[]` means detection FAILED; callers MUST fail closed
+      (route to local model or refuse to send the unmasked screenshot to the cloud).
+    """
+    if sys.platform != "win32" and uia_module is None:
+        return [], False
     try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        raw = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not raw:
-            return []
-        parsed = json.loads(raw)
-        if not isinstance(parsed, list):
-            return []
-        # Single rect comes back as [x1, y1, x2, y2]; multiple as [[...], [...]]
-        if len(parsed) == 4 and all(isinstance(v, (int, float)) for v in parsed):
-            parsed = [parsed]
-        regions: list[tuple[int, int, int, int]] = []
-        for item in parsed:
-            if isinstance(item, list) and len(item) == 4:
-                x1, y1, x2, y2 = (int(item[0]), int(item[1]), int(item[2]), int(item[3]))
-                if x2 > x1 and y2 > y1:
-                    regions.append((x1, y1, x2, y2))
-        return regions
+        auto = uia_module
+        if auto is None:
+            import uiautomation as auto  # type: ignore[no-redef]
+
+        init_ctx = getattr(auto, "UIAutomationInitializerInThread", None)
+        if init_ctx is not None:
+            with init_ctx():
+                return _scan_password_rects_in_process(auto), True
+        return _scan_password_rects_in_process(auto), True
     except Exception:
-        logger.debug("Windows UIA password field detection failed", exc_info=True)
+        logger.warning("In-process UIA password field detection failed (fail-closed)", exc_info=True)
+        return [], False
+
+
+def _scan_password_rects_in_process(auto: object) -> list[tuple[int, int, int, int]]:
+    fg = auto.GetForegroundControl()  # type: ignore[attr-defined]
+    if fg is None:
         return []
+    regions: list[tuple[int, int, int, int]] = []
+    stack = [fg]
+    visited = 0
+    while stack and visited < 500:
+        ctrl = stack.pop()
+        visited += 1
+        try:
+            is_pw = bool(getattr(ctrl, "IsPassword", False))
+            if is_pw:
+                rect = ctrl.BoundingRectangle
+                if rect and rect.right > rect.left + 2 and rect.bottom > rect.top + 2:
+                    regions.append((int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
+            children = ctrl.GetChildren() or []
+            stack.extend(children)
+        except Exception:
+            continue
+    return regions
+
+
+def detect_password_regions_uia(timeout: float = 2.0) -> list[tuple[int, int, int, int]]:
+    """Compatibility wrapper returning password rects (empty on failure)."""
+    regions, _ = detect_password_regions_uia_result()
+    return regions
 
 
 def detect_password_regions_android_xml(xml_text: str) -> list[tuple[int, int, int, int]]:

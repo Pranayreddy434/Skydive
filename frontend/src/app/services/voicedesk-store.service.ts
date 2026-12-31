@@ -1,5 +1,5 @@
 import { computed, inject, Injectable, signal } from '@angular/core';
-import { PendingConfirmation, Routine, RuntimeSettings, StepRecord, TaskState, TokenUsage, WsEvent } from '../models';
+import { CloudPayloadInfo, HighlightInfo, PendingConfirmation, Routine, RuntimeSettings, StepRecord, TaskState, TokenUsage, WsEvent } from '../models';
 import { VoiceDeskApiService } from './voicedesk-api.service';
 import { VoiceDeskWsService } from './voicedesk-ws.service';
 
@@ -26,6 +26,9 @@ export class VoiceDeskStore {
   readonly uiMessage = signal<string>('');
   readonly history = signal<TaskState[]>([]);
   readonly routines = signal<Routine[]>([]);
+  readonly lastHighlight = signal<HighlightInfo | null>(null);
+  readonly lastCloudPayload = signal<CloudPayloadInfo | null>(null);
+  readonly spentTodayUsd = signal<number>(0);
 
   readonly isRunning = computed(() => {
     const s = this.taskStatus();
@@ -100,12 +103,59 @@ export class VoiceDeskStore {
         | 'push_to_talk'
         | 'privacy_mask_passwords'
         | 'local_only_apps'
+        | 'speak_replies'
+        | 'show_me_how'
+        | 'strong_openrouter_model'
+        | 'input_cost_per_m'
+        | 'output_cost_per_m'
+        | 'daily_spend_limit_usd'
+        | 'offline_only'
+        | 'screenshot_on_demand'
+        | 'stream_actions'
       >
     >
   ): Promise<RuntimeSettings> {
     const updated = await this.api.updateSettings(patch);
     this.settings.set(updated);
     return updated;
+  }
+
+  async loadSpend(): Promise<void> {
+    try {
+      const s = await this.api.getSpend();
+      this.spentTodayUsd.set(s.spent_today_usd);
+    } catch {
+      // ignore
+    }
+  }
+
+  async sendCorrection(text: string): Promise<void> {
+    const id = this.currentTaskId();
+    if (!id || !text.trim()) {
+      return;
+    }
+    try {
+      await this.api.sendCorrection(id, text.trim());
+      this.uiMessage.set(`Sent correction: "${text.trim()}"`);
+    } catch (err: any) {
+      this.taskError.set(err?.error?.detail ?? String(err));
+    }
+  }
+
+  private speak(text: string): void {
+    if (!this.settings()?.speak_replies || !text.trim()) {
+      return;
+    }
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = this.settings()?.voice_language || 'en-US';
+        window.speechSynthesis.speak(utter);
+      }
+    } catch {
+      // Ignore TTS errors on unsupported browsers
+    }
   }
 
   async loadHistory(): Promise<void> {
@@ -205,6 +255,13 @@ export class VoiceDeskStore {
   }
 
   async stopActiveTask(): Promise<void> {
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore
+    }
     const id = this.currentTaskId();
     if (!id) {
       return;
@@ -298,6 +355,28 @@ export class VoiceDeskStore {
           category: event.category ?? 'sensitive',
           reason: event.reason ?? 'Approval required before executing this action.',
         });
+        this.speak(`Confirmation needed: ${event.reason ?? 'Please approve or deny.'}`);
+        break;
+      case 'highlight':
+        this.lastHighlight.set({
+          x: event.x ?? 0,
+          y: event.y ?? 0,
+          width: event.width ?? 1280,
+          height: event.height ?? 720,
+          label: event.label ?? '',
+          show_only: event.show_only,
+        });
+        break;
+      case 'cloud_payload':
+        this.lastCloudPayload.set({
+          step: event.step ?? 0,
+          provider: event.provider ?? '',
+          model: event.model ?? '',
+          sending_screenshot: Boolean(event.sending_screenshot),
+          controls_count: event.controls_count ?? 0,
+          active_window: event.active_window ?? '',
+          passwords_masked: event.passwords_masked ?? 0,
+        });
         break;
       case 'error':
         this.taskError.set(event.message ?? 'An error occurred.');
@@ -313,7 +392,9 @@ export class VoiceDeskStore {
           this.tokenUsage.set(event.token_usage);
         }
         this.uiMessage.set('');
+        this.speak(event.summary || 'Done.');
         void this.loadHistory();
+        void this.loadSpend();
         break;
       default:
         break;

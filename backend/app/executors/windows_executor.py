@@ -13,8 +13,8 @@ from typing import Any
 
 from PIL import Image
 
-from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult
-from app.safety.privacy import detect_password_regions_uia
+from .base import ControlInfo, Executor, IndexedElement, ScreenshotResult, WindowSnapshot
+from app.safety.privacy import detect_password_regions_uia, detect_password_regions_uia_result
 
 logger = logging.getLogger(__name__)
 
@@ -119,113 +119,178 @@ def normalize_key_combo(key_or_combo: str) -> list[str]:
     return [KEY_ALIASES.get(part, part) for part in parts]
 
 
+_WANTED_UIA_TYPES = {
+    "ButtonControl": "Button",
+    "HyperlinkControl": "Hyperlink",
+    "MenuItemControl": "MenuItem",
+    "EditControl": "Edit",
+    "CheckBoxControl": "CheckBox",
+    "RadioButtonControl": "RadioButton",
+    "TabItemControl": "TabItem",
+    "ComboBoxControl": "ComboBox",
+    "ListItemControl": "ListItem",
+}
+
+
+def _rect_tuple(rect: Any) -> tuple[int, int, int, int] | None:
+    if rect is None:
+        return None
+    try:
+        x1, y1, x2, y2 = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        if x2 > x1 + 2 and y2 > y1 + 2:
+            return (x1, y1, x2, y2)
+    except Exception:
+        pass
+    return None
+
+
+def capture_windows_snapshot_uia(
+    max_elements: int = 40,
+    *,
+    uia_module: Any | None = None,
+) -> dict[str, Any]:
+    """Read interactive elements, focused control, and password rects in ONE in-process UIA pass.
+
+    Replaces slow PowerShell subprocess spawns (typically 10-30x faster per step).
+    Returns `password_scan_ok=False` on error so callers fail closed instead of
+    sending an unmasked screenshot to the cloud.
+    """
+    t0 = time.monotonic()
+    if sys.platform != "win32" and uia_module is None:
+        return {
+            "elements": [],
+            "focused_control": None,
+            "password_regions": [],
+            "password_scan_ok": False,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    def _walk(auto: Any) -> dict[str, Any]:
+        fg = auto.GetForegroundControl()
+        focused_info: ControlInfo | None = None
+        try:
+            foc = auto.GetFocusedControl()
+            if foc is not None:
+                focused_info = ControlInfo(
+                    name=str(getattr(foc, "Name", "") or "").strip(),
+                    control_type=_WANTED_UIA_TYPES.get(
+                        str(getattr(foc, "ControlTypeName", "") or ""),
+                        str(getattr(foc, "ControlTypeName", "") or "").replace("Control", ""),
+                    ),
+                    source="uia",
+                    bounds=_rect_tuple(getattr(foc, "BoundingRectangle", None)),
+                    is_password=bool(getattr(foc, "IsPassword", False)),
+                )
+        except Exception:
+            focused_info = None
+
+        elements: list[dict[str, Any]] = []
+        password_regions: list[tuple[int, int, int, int]] = []
+        if fg is not None:
+            stack = [fg]
+            visited = 0
+            while stack and visited < 500:
+                ctrl = stack.pop()
+                visited += 1
+                try:
+                    is_pw = bool(getattr(ctrl, "IsPassword", False))
+                    bounds = _rect_tuple(getattr(ctrl, "BoundingRectangle", None))
+                    if is_pw and bounds is not None:
+                        password_regions.append(bounds)
+                    ct_name = str(getattr(ctrl, "ControlTypeName", "") or "")
+                    short_type = _WANTED_UIA_TYPES.get(ct_name, "")
+                    if (
+                        len(elements) < max_elements
+                        and short_type
+                        and bounds is not None
+                        and bool(getattr(ctrl, "IsEnabled", True))
+                    ):
+                        name = str(getattr(ctrl, "Name", "") or "").strip()
+                        if name or is_pw:
+                            elements.append(
+                                {
+                                    "name": name,
+                                    "control_type": short_type,
+                                    "bounds": list(bounds),
+                                    "is_password": is_pw,
+                                }
+                            )
+                    children = ctrl.GetChildren() or []
+                    stack.extend(children)
+                except Exception:
+                    continue
+        return {
+            "elements": elements,
+            "focused_control": focused_info,
+            "password_regions": password_regions,
+            "password_scan_ok": True,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    try:
+        auto = uia_module
+        if auto is None:
+            import uiautomation as auto  # type: ignore[no-redef]
+        init_ctx = getattr(auto, "UIAutomationInitializerInThread", None)
+        if init_ctx is not None:
+            with init_ctx():
+                return _walk(auto)
+        return _walk(auto)
+    except Exception:
+        logger.warning("In-process Windows UIA snapshot failed (fail-closed)", exc_info=True)
+        return {
+            "elements": [],
+            "focused_control": None,
+            "password_regions": [],
+            "password_scan_ok": False,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+
 def inspect_windows_control_uia(
     screen_x: int | None = None,
     screen_y: int | None = None,
     *,
     timeout: float = 2.0,
+    uia_module: Any | None = None,
 ) -> ControlInfo | None:
-    """Query the real control under `(screen_x, screen_y)` or keyboard focus via Windows UIA.
-
-    Uses built-in .NET `UIAutomationClient` (zero extra pip packages needed).
-    Returns `None` on non-Windows platforms, timeouts, or errors.
-    """
-    if sys.platform != "win32":
+    """Query the real control under `(screen_x, screen_y)` or keyboard focus via in-process UIA."""
+    if sys.platform != "win32" and uia_module is None:
         return None
 
-    if screen_x is not None and screen_y is not None:
-        ps_target = (
-            f"$el = [System.Windows.Automation.AutomationElement]::FromPoint("
-            f"[System.Windows.Point]::new({int(screen_x)}, {int(screen_y)}))"
-        )
-    else:
-        ps_target = "$el = [System.Windows.Automation.AutomationElement]::FocusedElement"
-
-    ps_script = (
-        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase; "
-        f"{ps_target}; "
-        "if ($null -eq $el) { exit 0 }; "
-        "$r = $el.Current.BoundingRectangle; "
-        "$obj = @{ name = [string]$el.Current.Name; "
-        "control_type = [string]$el.Current.ControlType.ProgrammaticName; "
-        "bounds = @([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom) }; "
-        "$obj | ConvertTo-Json -Compress"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        raw = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not raw:
+    def _query(auto: Any) -> ControlInfo | None:
+        if screen_x is not None and screen_y is not None:
+            ctrl = auto.ControlFromPoint(int(screen_x), int(screen_y))
+        else:
+            ctrl = auto.GetFocusedControl()
+        if ctrl is None:
             return None
-        data = json.loads(raw)
-        b = data.get("bounds")
-        bounds = (int(b[0]), int(b[1]), int(b[2]), int(b[3])) if isinstance(b, list) and len(b) == 4 else None
+        ct_raw = str(getattr(ctrl, "ControlTypeName", "") or "")
         return ControlInfo(
-            name=str(data.get("name", "") or "").strip(),
-            control_type=str(data.get("control_type", "") or "").strip(),
+            name=str(getattr(ctrl, "Name", "") or "").strip(),
+            control_type=_WANTED_UIA_TYPES.get(ct_raw, ct_raw.replace("Control", "")),
             source="uia",
-            bounds=bounds,
+            bounds=_rect_tuple(getattr(ctrl, "BoundingRectangle", None)),
+            is_password=bool(getattr(ctrl, "IsPassword", False)),
         )
+
+    try:
+        auto = uia_module
+        if auto is None:
+            import uiautomation as auto  # type: ignore[no-redef]
+        init_ctx = getattr(auto, "UIAutomationInitializerInThread", None)
+        if init_ctx is not None:
+            with init_ctx():
+                return _query(auto)
+        return _query(auto)
     except Exception:
-        logger.debug("Windows UIA control inspection failed", exc_info=True)
+        logger.debug("In-process Windows UIA control inspection failed", exc_info=True)
         return None
 
 
 def list_windows_elements_uia(max_elements: int = 40, *, timeout: float = 2.5) -> list[dict[str, Any]]:
-    """List visible interactive controls inside the foreground window via Windows UIA."""
-    if sys.platform != "win32":
-        return []
-    ps_script = (
-        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase; "
-        "$fg = [System.Windows.Automation.AutomationElement]::FocusedElement; "
-        "$win = [System.Windows.Automation.AutomationElement]::RootElement; "
-        "if ($null -ne $fg) { "
-        "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; "
-        "  $cur = $fg; while ($null -ne $cur) { $p = $walker.GetParent($cur); "
-        "    if ($null -eq $p -or $p.Current.ClassName -eq '#32769') { $win = $cur; break }; $cur = $p } "
-        "}; "
-        "$cond = New-Object System.Windows.Automation.PropertyCondition("
-        "[System.Windows.Automation.AutomationElement]::IsEnabledProperty, $true); "
-        "$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
-        "$out = @(); "
-        "$wanted = @('ControlType.Button','ControlType.Hyperlink','ControlType.MenuItem',"
-        "'ControlType.Edit','ControlType.CheckBox','ControlType.RadioButton',"
-        "'ControlType.TabItem','ControlType.ComboBox','ControlType.ListItem'); "
-        f"foreach ($el in $items) {{ if ($out.Count -ge {int(max_elements)}) {{ break }}; "
-        "  $ct = [string]$el.Current.ControlType.ProgrammaticName; "
-        "  if ($wanted -notcontains $ct) { continue }; "
-        "  $name = [string]$el.Current.Name; "
-        "  if ([string]::IsNullOrWhiteSpace($name)) { continue }; "
-        "  $r = $el.Current.BoundingRectangle; "
-        "  if ($r.Width -le 2 -or $r.Height -le 2) { continue }; "
-        "  $out += @{ name = $name.Trim(); control_type = $ct.Replace('ControlType.',''); "
-        "    bounds = @([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom) } "
-        "}; "
-        "$out | ConvertTo-Json -Compress -Depth 3"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        raw = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not raw:
-            return []
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return [parsed]
-        return parsed if isinstance(parsed, list) else []
-    except Exception:
-        logger.debug("Windows UIA element listing failed", exc_info=True)
-        return []
+    """List visible interactive controls inside the foreground window via in-process UIA."""
+    return capture_windows_snapshot_uia(max_elements=max_elements)["elements"]
 
 
 def compute_scaled_size(
@@ -262,6 +327,7 @@ class WindowsExecutor(Executor):
         control_inspector: Any | None = None,
         element_lister: Any | None = None,
         password_region_fn: Any | None = None,
+        snapshot_fn: Any | None = None,
         sleep_fn: Any | None = None,
         init_dpi: bool = True,
     ) -> None:
@@ -271,8 +337,9 @@ class WindowsExecutor(Executor):
         self._pyautogui = pyautogui_module
         self._active_window_fn = active_window_fn or get_windows_active_window_title
         self._control_inspector = control_inspector or inspect_windows_control_uia
-        self._element_lister = element_lister or list_windows_elements_uia
-        self._password_region_fn = password_region_fn or detect_password_regions_uia
+        self._element_lister = element_lister
+        self._password_region_fn = password_region_fn
+        self._snapshot_fn = snapshot_fn or capture_windows_snapshot_uia
         self._sleep_fn = sleep_fn or time.sleep
 
         # Coordinate mapping state updated on each screenshot / screen-size query
@@ -478,17 +545,14 @@ class WindowsExecutor(Executor):
         sy = max(0, min(self._scaled_height - 1, sy))
         return sx, sy
 
-    def list_elements(self, max_elements: int = 40) -> list[IndexedElement]:
-        self._ensure_geometry()
-        raw_items = self._element_lister(max_elements)
+    def _convert_raw_elements(self, raw_items: list[dict[str, Any]], max_elements: int) -> list[IndexedElement]:
         elements: list[IndexedElement] = []
-        for idx, item in enumerate(raw_items, start=1):
+        for item in raw_items:
             b = item.get("bounds")
             if not isinstance(b, list) or len(b) != 4:
                 continue
             x1, y1, x2, y2 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
             cx_raw, cy_raw = (x1 + x2) // 2, (y1 + y2) // 2
-            # Skip elements outside the active monitor
             if not (
                 self._origin_x <= cx_raw < self._origin_x + self._raw_width
                 and self._origin_y <= cy_raw < self._origin_y + self._raw_height
@@ -503,19 +567,59 @@ class WindowsExecutor(Executor):
                     center_x=cx,
                     center_y=cy,
                     bounds=(x1, y1, x2, y2),
+                    is_password=bool(item.get("is_password", False)),
                 )
             )
             if len(elements) >= max_elements:
                 break
         return elements
 
+    def list_elements(self, max_elements: int = 40) -> list[IndexedElement]:
+        self._ensure_geometry()
+        raw_items = self._element_lister(max_elements) if self._element_lister else list_windows_elements_uia(max_elements)
+        return self._convert_raw_elements(raw_items, max_elements)
+
     def get_password_regions(self) -> list[tuple[int, int, int, int]]:
-        try:
+        if self._password_region_fn is not None:
             regions = self._password_region_fn()
             return list(regions) if regions else []
-        except Exception:
-            logger.debug("Password region lookup failed", exc_info=True)
-            return []
+        regions, _ = detect_password_regions_uia_result()
+        return regions
+
+    def capture_ui_snapshot(self, max_elements: int = 40) -> WindowSnapshot:
+        """Read elements, focused control, and password regions in one in-process UIA pass."""
+        self._ensure_geometry()
+        t0 = time.monotonic()
+        active_window = self.get_active_window_title()
+        # Honor injected test hooks cleanly if provided
+        if self._element_lister is not None or self._password_region_fn is not None:
+            elements = self.list_elements(max_elements)
+            focused = self.inspect_control()
+            pw_ok = True
+            try:
+                pw_regions = self.get_password_regions()
+            except Exception:
+                pw_regions = []
+                pw_ok = False
+            return WindowSnapshot(
+                elements=elements,
+                focused_control=focused,
+                password_regions=pw_regions,
+                password_scan_ok=pw_ok,
+                active_window=active_window,
+                duration_ms=round((time.monotonic() - t0) * 1000.0, 1),
+            )
+
+        snap = self._snapshot_fn(max_elements)
+        elements = self._convert_raw_elements(list(snap.get("elements") or []), max_elements)
+        return WindowSnapshot(
+            elements=elements,
+            focused_control=snap.get("focused_control"),
+            password_regions=list(snap.get("password_regions") or []),
+            password_scan_ok=bool(snap.get("password_scan_ok", False)),
+            active_window=active_window,
+            duration_ms=float(snap.get("duration_ms", round((time.monotonic() - t0) * 1000.0, 1))),
+        )
 
     @property
     def geometry(self) -> tuple[int, int, int, int]:

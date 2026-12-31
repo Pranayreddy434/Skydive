@@ -130,8 +130,8 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
         </a>
       </div>
 
-      <!-- Thin live caption ticker directly under the floating bar -->
-      @if (voice.interimTranscript() || store.taskSummary() || store.taskError() || voice.voiceError()) {
+      <!-- Thin live caption & cloud-payload disclosure ticker directly under the floating bar -->
+      @if (voice.interimTranscript() || store.taskSummary() || store.taskError() || voice.voiceError() || (store.isRunning() && store.lastCloudPayload())) {
         <div class="sub-pill">
           @if (voice.interimTranscript()) {
             <span class="caption-live">“{{ voice.interimTranscript() }}”</span>
@@ -139,6 +139,11 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
             <span class="caption-err">{{ store.taskError() }}</span>
           } @else if (voice.voiceError()) {
             <span class="caption-warn">{{ voice.voiceError() }}</span>
+          } @else if (store.isRunning() && store.lastCloudPayload(); as cp) {
+            <span class="caption-live">
+              Sending to {{ cp.model }}: {{ cp.sending_screenshot ? 'masked screenshot' : 'controls only' }} · {{ cp.controls_count }} controls
+              @if (cp.passwords_masked > 0) { · {{ cp.passwords_masked }} pw masked }
+            </span>
           } @else if (store.taskSummary()) {
             <span class="caption-ok">{{ store.taskSummary() }}</span>
           }
@@ -228,7 +233,17 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
             <span>Screenshot</span>
             <button type="button" class="btn" (click)="previewImage.set('')">Close</button>
           </div>
-          <img [src]="previewImage()" alt="Screenshot preview" class="lightbox-img" />
+          <div class="lightbox-img-wrap">
+            <img [src]="previewImage()" alt="Screenshot preview" class="lightbox-img" />
+            @if (store.lastHighlight(); as hl) {
+              <div
+                class="target-ring"
+                [style.left.%]="(hl.x / (hl.width || 1)) * 100"
+                [style.top.%]="(hl.y / (hl.height || 1)) * 100"
+                [title]="hl.label"
+              ></div>
+            }
+          </div>
         </div>
       </div>
     }
@@ -622,6 +637,24 @@ import { VoiceDeskStore } from '../services/voicedesk-store.service';
       font-weight: 600;
     }
 
+    .lightbox-img-wrap {
+      position: relative;
+      display: inline-block;
+      width: 100%;
+    }
+
+    .target-ring {
+      position: absolute;
+      width: 28px;
+      height: 28px;
+      margin-left: -14px;
+      margin-top: -14px;
+      border-radius: 50%;
+      border: 3px solid #f43f5e;
+      box-shadow: 0 0 12px rgba(244, 63, 94, 0.85);
+      pointer-events: none;
+    }
+
     .lightbox-img {
       width: 100%;
       max-height: 75vh;
@@ -811,10 +844,15 @@ export class ControlPageComponent implements OnDestroy {
 
   submitText(): void {
     const text = this.commandText.trim();
-    if (!text || this.store.isRunning()) {
+    if (!text) {
       return;
     }
     this.commandText = '';
+    // Phase 3 Step 15: typing/speaking while running sends a live correction!
+    if (this.store.isRunning()) {
+      void this.store.sendCorrection(text);
+      return;
+    }
     void this.store.startTask(text);
   }
 

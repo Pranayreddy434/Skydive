@@ -46,12 +46,28 @@ def build_openrouter_messages(
     system_prompt: str,
     task: str,
     history: list[HistoryItem],
-    latest_screenshot: bytes,
+    latest_screenshot: bytes | None,
 ) -> list[dict[str, Any]]:
-    """Build OpenAI-compatible Chat Completions messages with rolling screenshot history."""
+    """Build OpenAI-compatible Chat Completions messages with optional screenshot.
+
+    When `latest_screenshot` is `None` (controls-only turn), sends only text so
+    simple well-labeled screens use far fewer tokens and respond faster.
+    """
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
     if not history:
+        if latest_screenshot is None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Task: {task}\n\n"
+                        "Use the numbered on-screen controls list in the system prompt. "
+                        "If it is not enough, call `request_screenshot`."
+                    ),
+                }
+            )
+            return messages
         messages.append(
             {
                 "role": "user",
@@ -73,31 +89,37 @@ def build_openrouter_messages(
             f"-> {item.result_text}"
         )
     lines.append("")
-    lines.append("Decide the next action (or a short safe batch of actions) using the latest screenshot below.")
+    if latest_screenshot is None:
+        lines.append(
+            "Decide the next action using the numbered controls list (or call `request_screenshot` if you need pixels)."
+        )
+    else:
+        lines.append("Decide the next action (or a short safe batch of actions) using the latest screenshot below.")
 
     content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
-    for item in history:
-        if item.screenshot_bytes:
-            content.append(
-                {
-                    "type": "text",
-                    "text": f"[Historical screenshot before step {item.step}]",
-                }
-            )
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _image_data_url(item.screenshot_bytes)},
-                }
-            )
+    if latest_screenshot is not None:
+        for item in history:
+            if item.screenshot_bytes:
+                content.append(
+                    {
+                        "type": "text",
+                        "text": f"[Historical screenshot before step {item.step}]",
+                    }
+                )
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _image_data_url(item.screenshot_bytes)},
+                    }
+                )
 
-    content.append({"type": "text", "text": "[Latest screenshot]"})
-    content.append(
-        {
-            "type": "image_url",
-            "image_url": {"url": _image_data_url(latest_screenshot)},
-        }
-    )
+        content.append({"type": "text", "text": "[Latest screenshot]"})
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": _image_data_url(latest_screenshot)},
+            }
+        )
     messages.append({"role": "user", "content": content})
     return messages
 
@@ -144,7 +166,7 @@ class OpenRouterProvider(LLMProvider):
         *,
         system_prompt: str,
         task: str,
-        latest_screenshot: bytes,
+        latest_screenshot: bytes | None,
         history: list[HistoryItem],
     ) -> AgentTurn:
         messages = build_openrouter_messages(system_prompt, task, history, latest_screenshot)
@@ -217,6 +239,122 @@ class OpenRouterProvider(LLMProvider):
                 )
             )
 
+        return AgentTurn(
+            tool_call=parsed_calls[0],
+            tool_calls=tuple(parsed_calls),
+            text=text,
+            usage=usage,
+        )
+
+    async def stream_next_action(
+        self,
+        *,
+        system_prompt: str,
+        task: str,
+        latest_screenshot: bytes | None,
+        history: list[HistoryItem],
+    ) -> AgentTurn:
+        """Stream tool-call deltas and return once a complete valid action arrives.
+
+        Falls back gracefully to standard `next_action` if streaming is unavailable.
+        """
+        messages = build_openrouter_messages(system_prompt, task, history, latest_screenshot)
+        try:
+            stream = await self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=self._tools,
+                tool_choice="auto",
+                max_tokens=self.max_tokens,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except Exception:
+            return await self.next_action(
+                system_prompt=system_prompt,
+                task=task,
+                latest_screenshot=latest_screenshot,
+                history=history,
+            )
+
+        text_parts: list[str] = []
+        tool_buf: dict[int, dict[str, str]] = {}
+        usage = TokenUsage()
+        first_complete: ToolCall | None = None
+
+        async for chunk in stream:
+            u = getattr(chunk, "usage", None)
+            if u is not None:
+                usage = TokenUsage(
+                    input_tokens=int(getattr(u, "prompt_tokens", 0) or 0),
+                    output_tokens=int(getattr(u, "completion_tokens", 0) or 0),
+                )
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            content_piece = getattr(delta, "content", None)
+            if content_piece:
+                text_parts.append(str(content_piece))
+            tc_deltas = getattr(delta, "tool_calls", None) or []
+            for tcd in tc_deltas:
+                idx = int(getattr(tcd, "index", 0) or 0)
+                slot = tool_buf.setdefault(idx, {"id": "", "name": "", "args": ""})
+                if getattr(tcd, "id", None):
+                    slot["id"] = str(tcd.id)
+                fn = getattr(tcd, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        slot["name"] += str(fn.name)
+                    if getattr(fn, "arguments", None):
+                        slot["args"] += str(fn.arguments)
+                # Act as soon as tool call 0 has valid complete JSON arguments!
+                if idx == 0 and slot["name"] and slot["args"].rstrip().endswith("}"):
+                    try:
+                        parsed = json.loads(slot["args"])
+                        if isinstance(parsed, dict):
+                            first_complete = ToolCall(
+                                name=slot["name"],
+                                arguments=parsed,
+                                call_id=slot["id"],
+                            )
+                            break
+                    except json.JSONDecodeError:
+                        pass
+            if first_complete is not None:
+                break
+
+        text = "".join(text_parts).strip()
+        if first_complete is not None:
+            return AgentTurn(
+                tool_call=first_complete,
+                tool_calls=(first_complete,),
+                text=text,
+                usage=usage,
+            )
+
+        parsed_calls: list[ToolCall] = []
+        for idx in sorted(tool_buf)[:5]:
+            slot = tool_buf[idx]
+            raw_args = slot["args"] or "{}"
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict) and slot["name"]:
+                    parsed_calls.append(ToolCall(name=slot["name"], arguments=parsed, call_id=slot["id"]))
+            except Exception:
+                if not parsed_calls:
+                    return AgentTurn(
+                        tool_call=None,
+                        text=text,
+                        usage=usage,
+                        raw_error=f"Invalid streamed tool JSON arguments ({raw_args!r}).",
+                    )
+                break
+
+        if not parsed_calls:
+            return AgentTurn(tool_call=None, text=text, usage=usage)
         return AgentTurn(
             tool_call=parsed_calls[0],
             tool_calls=tuple(parsed_calls),

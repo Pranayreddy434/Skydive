@@ -148,6 +148,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "required": ["reason"],
     },
     {
+        "name": "request_screenshot",
+        "description": "Request a visual screenshot of the current screen when the numbered controls list is not enough to decide accurately.",
+        "properties": {
+            "reason": {"type": "string", "description": "Short reason why you need to see the screenshot."},
+        },
+        "required": ["reason"],
+    },
+    {
         "name": "done",
         "description": "Call this when the user's task is complete or cannot be completed safely.",
         "properties": {

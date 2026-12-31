@@ -116,6 +116,34 @@ class Settings(BaseSettings):
     push_to_talk: bool = Field(
         default=False, alias="VOICEDESK_PUSH_TO_TALK"
     )
+    speak_replies: bool = Field(
+        default=False, alias="VOICEDESK_SPEAK_REPLIES"
+    )
+    show_me_how: bool = Field(
+        default=False, alias="VOICEDESK_SHOW_ME_HOW"
+    )
+    # Phase 4: Cost, routing, offline mode
+    strong_openrouter_model: str = Field(
+        default="", alias="VOICEDESK_STRONG_OPENROUTER_MODEL"
+    )
+    input_cost_per_m: float = Field(
+        default=0.0, ge=0.0, alias="VOICEDESK_INPUT_COST_PER_M"
+    )
+    output_cost_per_m: float = Field(
+        default=0.0, ge=0.0, alias="VOICEDESK_OUTPUT_COST_PER_M"
+    )
+    daily_spend_limit_usd: float = Field(
+        default=0.0, ge=0.0, alias="VOICEDESK_DAILY_SPEND_LIMIT_USD"
+    )
+    offline_only: bool = Field(
+        default=False, alias="VOICEDESK_OFFLINE_ONLY"
+    )
+    screenshot_on_demand: bool = Field(
+        default=True, alias="VOICEDESK_SCREENSHOT_ON_DEMAND"
+    )
+    stream_actions: bool = Field(
+        default=False, alias="VOICEDESK_STREAM_ACTIONS"
+    )
     # Auth (random token auto-generated if blank)
     auth_token: str = Field(default="", alias="VOICEDESK_AUTH_TOKEN")
     auth_token_file: str = Field(default="logs/.auth_token", alias="VOICEDESK_AUTH_TOKEN_FILE")

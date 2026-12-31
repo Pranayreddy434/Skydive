@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -32,11 +32,12 @@ class ControlInfo:
     control_type: str = ""
     source: str = ""  # e.g. "uia", "uiautomator"
     bounds: tuple[int, int, int, int] | None = None  # (x1, y1, x2, y2) in raw pixels
+    is_password: bool = False
 
     @property
     def is_identified(self) -> bool:
         """True if at least a non-empty name or control type was detected."""
-        return bool(self.name.strip() or self.control_type.strip())
+        return bool(self.name.strip() or self.control_type.strip() or self.is_password)
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class IndexedElement:
     center_x: int  # In screenshot coordinate space
     center_y: int  # In screenshot coordinate space
     bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    is_password: bool = False
 
     def to_control_info(self, source: str = "") -> ControlInfo:
         return ControlInfo(
@@ -56,11 +58,25 @@ class IndexedElement:
             control_type=self.control_type,
             source=source,
             bounds=self.bounds,
+            is_password=self.is_password,
         )
 
     def format_line(self) -> str:
         label = self.name or "(unnamed)"
-        return f"[{self.id}] {self.control_type or 'Control'} \"{label}\" ({self.center_x}, {self.center_y})"
+        suffix = " [PASSWORD]" if self.is_password else ""
+        return f"[{self.id}] {self.control_type or 'Control'} \"{label}\" ({self.center_x}, {self.center_y}){suffix}"
+
+
+@dataclass(frozen=True)
+class WindowSnapshot:
+    """Single-pass UI snapshot reused for element targeting, safety, and password masking."""
+
+    elements: list[IndexedElement] = field(default_factory=list)
+    focused_control: ControlInfo | None = None
+    password_regions: list[tuple[int, int, int, int]] = field(default_factory=list)
+    password_scan_ok: bool = True
+    active_window: str = ""
+    duration_ms: float = 0.0
 
 
 class Executor(ABC):
@@ -138,6 +154,27 @@ class Executor(ABC):
     def get_password_regions(self) -> list[tuple[int, int, int, int]]:
         """Return physical-screen `(x1, y1, x2, y2)` rects for visible password fields."""
         return []
+
+    def capture_ui_snapshot(self, max_elements: int = 40) -> WindowSnapshot:
+        """Capture elements, focused control, and password regions in one pass when supported.
+
+        Subclasses override this to avoid multiple expensive UIA / ADB tree dumps per step.
+        """
+        elements = self.list_elements(max_elements=max_elements)
+        focused = self.inspect_control()
+        password_scan_ok = True
+        try:
+            pw_regions = self.get_password_regions()
+        except Exception:
+            pw_regions = []
+            password_scan_ok = False
+        return WindowSnapshot(
+            elements=elements,
+            focused_control=focused,
+            password_regions=pw_regions,
+            password_scan_ok=password_scan_ok,
+            active_window=self.get_active_window_title(),
+        )
 
     def launch_app(self, app_name: str) -> str:
         """Optional native app launcher (implemented by AndroidAdbExecutor)."""

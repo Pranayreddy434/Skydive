@@ -171,6 +171,48 @@ _MAXIMIZE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Extra instant commands (Phase 3 Step 18): volume, brightness, search, close window, open folder
+_KNOWN_FOLDERS: dict[str, str] = {
+    "downloads": "shell:Downloads",
+    "download": "shell:Downloads",
+    "documents": "shell:Personal",
+    "document": "shell:Personal",
+    "desktop": "shell:Desktop",
+    "pictures": "shell:My Pictures",
+    "photos": "shell:My Pictures",
+    "music": "shell:My Music",
+    "videos": "shell:My Video",
+}
+_OPEN_FOLDER_RE = re.compile(
+    r"^(?:open|show)\s+(?:the\s+|my\s+)?(" + "|".join(_KNOWN_FOLDERS) + r")(?:\s+folder)?$",
+    re.IGNORECASE,
+)
+_CLOSE_WIN_RE = re.compile(r"^(?:close|quit|exit)\s+(?:this\s+|the\s+|active\s+)?(?:window|app|tab)$|^close$", re.IGNORECASE)
+_VOLUME_UP_RE = re.compile(r"^(?:volume\s+up|increase\s+volume|louder|turn\s+up\s+(?:the\s+)?volume)$", re.IGNORECASE)
+_VOLUME_DOWN_RE = re.compile(r"^(?:volume\s+down|decrease\s+volume|quieter|turn\s+down\s+(?:the\s+)?volume)$", re.IGNORECASE)
+_VOLUME_MUTE_RE = re.compile(r"^(?:mute|mute\s+volume|unmute|toggle\s+mute)$", re.IGNORECASE)
+_BRIGHTNESS_UP_RE = re.compile(r"^(?:brightness\s+up|increase\s+brightness|brighter)$", re.IGNORECASE)
+_BRIGHTNESS_DOWN_RE = re.compile(r"^(?:brightness\s+down|decrease\s+brightness|dimmer)$", re.IGNORECASE)
+_SEARCH_WEB_RE = re.compile(
+    r"^search(?:\s+(google|youtube))?\s+for\s+(.+)$",
+    re.IGNORECASE,
+)
+_LOCAL_SEARCH_RE = re.compile(
+    r"^(?:(youtube|google|యూట్యూబ్|గూగుల్|यूट्यूब|गूगल)\s+(?:lo|me|లో|में)\s+)?(.+?)\s+(?:search|వెతుకు|సెర్చ్|खोजो|सर्च)\s*(?:chey|cheyandi|karo|kare)?$",
+    re.IGNORECASE,
+)
+_MIXED_OPEN_RE = re.compile(
+    r"\b(?:chrome|browser|క్రోమ్|क्रोम)\s+(?:lo|me|లో|में)\s+([a-z0-9.\-]+)\s+(?:open|teruvu|kholo|తెరువు|खोलो)\b",
+    re.IGNORECASE,
+)
+_MIXED_VOL_UP_RE = re.compile(r"\b(?:volume|sound|ఆడియో|आवाज|वॉल्यूम)\b.*(?:badhao|penchu|up|high|बढ़ाओ|పెంచు)", re.IGNORECASE)
+_MIXED_VOL_DOWN_RE = re.compile(r"\b(?:volume|sound|ఆడియో|आवाज|वॉल्यूम)\b.*(?:kam\s+karo|tagginchu|down|low|कम\s+करो|తగ్గించు)", re.IGNORECASE)
+_MIXED_CLOSE_RE = re.compile(r"\b(?:window|app|విండో|विंडो)\b.*(?:band\s+karo|close\s+chey|moyandi|बंद\s+करो|మూసివేయి)", re.IGNORECASE)
+_MIXED_FOLDER_RE = re.compile(
+    r"\b(" + "|".join(_KNOWN_FOLDERS) + r")\b.*(?:folder|ఫోల్డర్|फोल्डर)?\s*(?:open|teruvu|kholo|తెరువు|खोलो)",
+    re.IGNORECASE,
+)
+
 
 def _normalize_voice_command(text: str) -> str:
     """Strip common spoken filler phrases and normalize 'dot com' style domains."""
@@ -215,6 +257,36 @@ def match_fast_path(task_text: str, executor_name: str = "windows") -> list[Fast
             FastStep("wait", {"seconds": 0.7}, "Wait for Notepad window to focus"),
             FastStep("type_text", {"text": text_to_type}, f"Type '{text_to_type}' into Notepad"),
         ]
+
+    # Allow explicit web search before general complex guard (Step 18)
+    m_search = _SEARCH_WEB_RE.match(cleaned)
+    if m_search:
+        from urllib.parse import quote_plus
+
+        engine = (m_search.group(1) or "google").lower()
+        query = m_search.group(2).strip()
+        if query and not _COMPLEX_OR_SENSITIVE_RE.search(query):
+            url = (
+                f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+                if engine == "youtube"
+                else f"https://www.google.com/search?q={quote_plus(query)}"
+            )
+            return [FastStep("open_url", {"url": url}, f"Search {engine.title()} for '{query}'")]
+
+    m_lsearch = _LOCAL_SEARCH_RE.match(cleaned)
+    if m_lsearch:
+        from urllib.parse import quote_plus
+
+        raw_eng = (m_lsearch.group(1) or "google").lower()
+        engine = "youtube" if raw_eng in {"youtube", "యూట్యూబ్", "यूट्यूब"} else "google"
+        query = m_lsearch.group(2).strip()
+        if query and not _COMPLEX_OR_SENSITIVE_RE.search(query):
+            url = (
+                f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+                if engine == "youtube"
+                else f"https://www.google.com/search?q={quote_plus(query)}"
+            )
+            return [FastStep("open_url", {"url": url}, f"Search {engine.title()} for '{query}'")]
 
     # Guard: anything complex or sensitive goes through the full LLM + safety checks
     if _COMPLEX_OR_SENSITIVE_RE.search(cleaned):
@@ -328,5 +400,30 @@ def match_fast_path(task_text: str, executor_name: str = "windows") -> list[Fast
         tgt = _resolve_localized_target_name(m_lfoc.group(1))
         if tgt and len(tgt) <= 40:
             return [FastStep("focus_window", {"title_query": tgt}, f"Focus '{tgt}' window instantly")]
+
+    # 8. Extra instant commands (Step 18): folders, volume, brightness, close window, mixed NLU
+    m_folder = _OPEN_FOLDER_RE.match(cleaned) or _MIXED_FOLDER_RE.search(cleaned)
+    if m_folder:
+        folder_key = m_folder.group(1).lower()
+        return [FastStep("open_folder", {"folder": folder_key}, f"Open {folder_key.title()} folder")]
+
+    if _VOLUME_UP_RE.match(cleaned) or _MIXED_VOL_UP_RE.search(cleaned):
+        return [FastStep("press_key", {"key_or_combo": "volumeup"}, "Increase volume")]
+    if _VOLUME_DOWN_RE.match(cleaned) or _MIXED_VOL_DOWN_RE.search(cleaned):
+        return [FastStep("press_key", {"key_or_combo": "volumedown"}, "Decrease volume")]
+    if _VOLUME_MUTE_RE.match(cleaned):
+        return [FastStep("press_key", {"key_or_combo": "volumemute"}, "Toggle mute")]
+    if _BRIGHTNESS_UP_RE.match(cleaned):
+        return [FastStep("adjust_brightness", {"delta": 10}, "Increase screen brightness")]
+    if _BRIGHTNESS_DOWN_RE.match(cleaned):
+        return [FastStep("adjust_brightness", {"delta": -10}, "Decrease screen brightness")]
+    if _CLOSE_WIN_RE.match(cleaned) or _MIXED_CLOSE_RE.search(cleaned):
+        return [FastStep("press_key", {"key_or_combo": "alt+f4"}, "Close active window")]
+
+    m_mixed = _MIXED_OPEN_RE.search(cleaned)
+    if m_mixed:
+        resolved = _resolve_localized_open(m_mixed.group(1))
+        if resolved:
+            return resolved
 
     return None
