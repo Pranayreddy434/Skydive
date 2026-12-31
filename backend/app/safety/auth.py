@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
+import logging
+import re
 import secrets
+import threading
+import time
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlparse
@@ -15,6 +20,93 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 AUTH_COOKIE_NAME = "voicedesk_token"
 AUTH_HEADER_NAME = "x-voicedesk-token"
+LAUNCH_CODE_PARAM = "launch_code"
+DEFAULT_LAUNCH_CODE_TTL_SECONDS = 60.0
+
+_REDACT_QUERY_RE = re.compile(r"((?:launch_code|token)=)([^&\s'\"]+)", re.IGNORECASE)
+_REDACT_BEARER_RE = re.compile(r"(Bearer\s+)([^\s'\",;]+)", re.IGNORECASE)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact one-time launch codes and auth tokens from log messages."""
+    redacted = _REDACT_QUERY_RE.sub(r"\1[REDACTED]", text)
+    return _REDACT_BEARER_RE.sub(r"\1[REDACTED]", redacted)
+
+
+class AccessLogRedactionFilter(logging.Filter):
+    """Prevents launch codes and auth tokens from appearing in uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            formatted = record.getMessage()
+            redacted = redact_sensitive_text(formatted)
+            if redacted != formatted:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+def install_access_log_redactor() -> None:
+    """Attach `AccessLogRedactionFilter` to uvicorn access/error loggers (idempotent)."""
+    for logger_name in ("uvicorn.access", "uvicorn.error", "app.main"):
+        log = logging.getLogger(logger_name)
+        if not any(isinstance(f, AccessLogRedactionFilter) for f in log.filters):
+            log.addFilter(AccessLogRedactionFilter())
+
+
+class OneTimeLaunchCodeStore:
+    """In-memory store of short-lived, single-use launch codes (stored as SHA-256 digests)."""
+
+    def __init__(self, ttl_seconds: float = DEFAULT_LAUNCH_CODE_TTL_SECONDS) -> None:
+        self.ttl_seconds = max(1.0, float(ttl_seconds))
+        self._lock = threading.Lock()
+        self._codes: dict[str, float] = {}  # sha256(code) -> monotonic expiry
+
+    @staticmethod
+    def _digest(code: str) -> str:
+        return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+    def _prune_unlocked(self, now: float) -> None:
+        expired = [digest for digest, exp in self._codes.items() if now >= exp]
+        for digest in expired:
+            del self._codes[digest]
+
+    def register(self, code: str, *, ttl_seconds: float | None = None) -> None:
+        """Register an externally generated one-time code (hashed, never logged)."""
+        cleaned = (code or "").strip()
+        if len(cleaned) < 16:
+            return
+        ttl = self.ttl_seconds if ttl_seconds is None else max(0.0, float(ttl_seconds))
+        now = time.monotonic()
+        with self._lock:
+            self._prune_unlocked(now)
+            self._codes[self._digest(cleaned)] = now + ttl
+
+    def issue(self, *, ttl_seconds: float | None = None) -> str:
+        """Create and register a fresh random one-time launch code."""
+        code = secrets.token_urlsafe(24)
+        self.register(code, ttl_seconds=ttl_seconds)
+        return code
+
+    def consume(self, candidate: str | None) -> bool:
+        """Validate and permanently consume a one-time code (constant-time digest match)."""
+        if not candidate or not candidate.strip():
+            return False
+        cand_digest = self._digest(candidate.strip())
+        now = time.monotonic()
+        matched_key: str | None = None
+        with self._lock:
+            self._prune_unlocked(now)
+            for stored_digest in list(self._codes):
+                if hmac.compare_digest(cand_digest, stored_digest):
+                    matched_key = stored_digest
+                    break
+            if matched_key is not None:
+                del self._codes[matched_key]
+                return True
+        return False
 
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1", "testserver")
 DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1", "testserver")

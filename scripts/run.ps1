@@ -42,6 +42,17 @@ function Open-VoiceDeskWindow([string]$Url) {
     }
 }
 
+$FrontendProc = $null
+$UseFastProd = (-not $Dev) -and (Test-Path $DistIndex)
+$LaunchCode = ""
+if ($UseFastProd) {
+    # Generate a random one-time launch code (passed to backend via env, never logged!)
+    $bytes = New-Object byte[] 24
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $LaunchCode = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
+    $env:VOICEDESK_LAUNCH_CODE = $LaunchCode
+}
+
 Write-Host "==> Starting VoiceDesk backend on http://127.0.0.1:8000 ..." -ForegroundColor Cyan
 $BackendProc = Start-Process `
     -FilePath $UvicornExe `
@@ -49,12 +60,12 @@ $BackendProc = Start-Process `
     -WorkingDirectory $BackendDir `
     -PassThru `
     -NoNewWindow
-
-$FrontendProc = $null
-$UseFastProd = (-not $Dev) -and (Test-Path $DistIndex)
+Remove-Item Env:VOICEDESK_LAUNCH_CODE -ErrorAction SilentlyContinue
 
 if ($UseFastProd) {
     $UiUrl = "http://localhost:8000"
+    $OpenUrl = "http://localhost:8000/?launch_code=$LaunchCode"
+    $LaunchCode = ""
     Write-Host "==> FAST mode: serving production UI directly (1 process, ~22x smaller bundle)!" -ForegroundColor Green
     Start-Sleep -Milliseconds 1200
 } else {
@@ -62,6 +73,7 @@ if ($UseFastProd) {
         throw "Frontend node_modules not found. Run .\scripts\setup.ps1 first."
     }
     $UiUrl = "http://localhost:4200"
+    $OpenUrl = $UiUrl
     Write-Host "==> Starting Angular dev server on $UiUrl ..." -ForegroundColor Cyan
     $FrontendProc = Start-Process `
         -FilePath "npm.cmd" `
@@ -73,8 +85,9 @@ if ($UseFastProd) {
 }
 
 if (-not $NoWindow) {
-    Open-VoiceDeskWindow $UiUrl
+    Open-VoiceDeskWindow $OpenUrl
 }
+$OpenUrl = ""
 
 Write-Host ""
 Write-Host "VoiceDesk is running!" -ForegroundColor Green

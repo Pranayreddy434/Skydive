@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 import uuid
@@ -12,9 +13,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.agent.llm import LLMError, LLMProvider, create_provider
@@ -25,14 +27,17 @@ from app.executors import AndroidAdbExecutor, Executor, WindowsExecutor
 from app.executors.android_adb_executor import AdbError
 from app.safety import (
     AUTH_COOKIE_NAME,
+    LAUNCH_CODE_PARAM,
     AuditLogger,
     DailySpendTracker,
     GlobalKillSwitch,
     LocalAuthMiddleware,
+    OneTimeLaunchCodeStore,
     SafetyPolicy,
     estimate_cost_usd,
     extract_cookie_token,
     extract_token_from_headers,
+    install_access_log_redactor,
     load_or_create_token,
     verify_token,
 )
@@ -391,8 +396,15 @@ def create_app(
         lifespan=lifespan,
     )
 
+    install_access_log_redactor()
     auth_token = load_or_create_token(cfg.auth_token, cfg.resolved_token_file)
     app.state.auth_token = auth_token
+
+    launch_codes = OneTimeLaunchCodeStore()
+    initial_code = os.environ.pop("VOICEDESK_LAUNCH_CODE", "").strip()
+    if initial_code:
+        launch_codes.register(initial_code)
+    app.state.launch_codes = launch_codes
 
     # Allow serving the built Angular app directly from FastAPI (no dev-server proxy hop)
     @app.middleware("http")
@@ -453,18 +465,36 @@ def create_app(
             ),
         }
 
-    def _spa_index_response() -> FileResponse:
+    def _spa_index_response(request: Request) -> Any:
         assert static_dir_arg is not None
-        resp = FileResponse(static_dir_arg / "index.html")
-        resp.set_cookie(
-            key=AUTH_COOKIE_NAME,
-            value=auth_token,
-            httponly=True,
-            samesite="strict",
-            secure=False,
-            path="/",
-        )
-        return resp
+        code = request.query_params.get(LAUNCH_CODE_PARAM, "").strip()
+        if code:
+            if not launch_codes.consume(code):
+                return JSONResponse(
+                    {"detail": "Invalid or expired launch code."},
+                    status_code=401,
+                )
+            # Strip launch_code from URL via 303 redirect and set HttpOnly cookie once
+            remaining = [
+                (k, v)
+                for k, v in request.query_params.multi_items()
+                if k != LAUNCH_CODE_PARAM
+            ]
+            clean_url = request.url.path or "/"
+            if remaining:
+                clean_url = f"{clean_url}?{urlencode(remaining)}"
+            redirect = RedirectResponse(url=clean_url, status_code=303)
+            redirect.set_cookie(
+                key=AUTH_COOKIE_NAME,
+                value=auth_token,
+                httponly=True,
+                samesite="strict",
+                secure=False,
+                path="/",
+            )
+            return redirect
+        # Loading "/" or any SPA route without a launch code NEVER hands out the auth token
+        return FileResponse(static_dir_arg / "index.html")
 
     @app.get("/settings")
     async def get_runtime_settings(request: Request) -> Any:
@@ -474,7 +504,7 @@ def create_app(
         accept = request.headers.get("accept", "").lower()
         is_api_prefix = bool(request.scope.get("voicedesk_is_api_prefix"))
         if static_dir_arg is not None and not is_api_prefix and "text/html" in accept:
-            return _spa_index_response()
+            return _spa_index_response(request)
         return runtime.to_public_dict(cfg)
 
     @app.patch("/settings")
@@ -956,15 +986,13 @@ def create_app(
         reserved_prefixes = ("health", "settings", "setup", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
         @app.get("/{full_path:path}", include_in_schema=False)
-        async def serve_spa(full_path: str):
+        async def serve_spa(full_path: str, request: Request):
             if full_path and any(full_path == p.rstrip("/") or full_path.startswith(p) for p in reserved_prefixes):
                 raise HTTPException(status_code=404, detail="Not found.")
             candidate = (dist_dir / full_path).resolve()
             if full_path and candidate.is_file() and dist_dir.resolve() in candidate.parents:
                 return FileResponse(candidate)
-            # Set HttpOnly SameSite=Strict cookie on the local SPA entry page so the
-            # standalone desktop window authenticates seamlessly with zero manual copy-paste.
-            return _spa_index_response()
+            return _spa_index_response(request)
 
     return app
 
@@ -973,12 +1001,13 @@ app = create_app()
 
 
 def main() -> None:
-    """Start the VoiceDesk backend and open the UI in the default browser."""
-    import os
+    """Start the VoiceDesk backend and open the UI with a one-time launch code."""
     import uvicorn
 
+    install_access_log_redactor()
     cfg = get_settings()
-    url = f"http://localhost:{cfg.port}"
+    code = app.state.launch_codes.issue()
+    url = f"http://localhost:{cfg.port}/?{LAUNCH_CODE_PARAM}={code}"
     if os.environ.get("VOICEDESK_NO_BROWSER", "").strip().lower() not in {"1", "true", "yes"}:
         timer = threading.Timer(1.2, lambda: webbrowser.open(url))
         timer.daemon = True

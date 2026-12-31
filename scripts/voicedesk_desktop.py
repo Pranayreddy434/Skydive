@@ -10,6 +10,14 @@ import os
 import sys
 
 
+def _build_launch_url(base_url: str) -> str:
+    code = os.environ.pop("VOICEDESK_LAUNCH_CODE", "").strip()
+    if code and "launch_code=" not in base_url:
+        sep = "&" if "?" in base_url else "?"
+        return f"{base_url}{sep}launch_code={code}"
+    return base_url
+
+
 def launch_desktop(url: str = "http://localhost:8000", title: str = "VoiceDesk") -> None:
     try:
         import webview  # type: ignore[import-not-found]
@@ -21,10 +29,11 @@ def launch_desktop(url: str = "http://localhost:8000", title: str = "VoiceDesk")
         )
         raise SystemExit(1)
 
+    target_url = _build_launch_url(url)
     os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--use-fake-ui-for-media-stream")
     webview.create_window(
         title,
-        url,
+        target_url,
         width=680,
         height=260,
         on_top=True,
