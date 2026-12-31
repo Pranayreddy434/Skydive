@@ -1,0 +1,20 @@
+# VoiceDesk Offline Evaluation Configuration
+
+base_model_id: showlab/ShowUI-2B
+adapter_path: ml/outputs/voicedesk-showui2b-lora/adapter
+dataset_dir: ml/data/processed
+val_split: val.jsonl
+
+quant: none              # none | 8bit | 4bit (use 4bit on CUDA GPUs)
+device: auto             # auto | cuda | cpu
+max_new_tokens: 256
+max_eval_samples: 100
+
+# A predicted click counts as correct if inside target_box (when present)
+# OR within this pixel radius of the ground-truth click coordinate.
+click_radius_px: 40
+
+# Print an honest noise warning when validation set is smaller than this
+small_val_threshold: 50
+
+report_out: ml/outputs/eval_report.json

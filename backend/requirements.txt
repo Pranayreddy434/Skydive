@@ -1,0 +1,27 @@
+# Pinned dependencies for VoiceDesk backend (Phases 1 & 2)
+# Install with: pip install -r requirements.txt
+
+# Executors & images
+mss==10.2.0
+pyautogui==0.9.54
+pillow==13.0.0
+
+# Config & validation
+pydantic==2.14.4
+pydantic-settings==2.16.4
+
+# MCP server (pinned <2 to keep official FastMCP API)
+mcp==1.30.0
+
+# Standalone FastAPI backend & WebSocket
+fastapi==0.168.3
+uvicorn==0.58.0
+websockets==17.4
+python-multipart==0.0.37
+
+# LLM provider SDK (OpenAI-compatible client used for OpenRouter; model IDs come from .env)
+openai==3.74.1
+
+# Testing
+pytest==9.2.0
+pytest-asyncio==1.5.0

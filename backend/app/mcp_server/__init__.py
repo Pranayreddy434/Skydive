@@ -1,0 +1,2 @@
+"""VoiceDesk MCP Server package."""
+

@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local config
+.env
+.env.local
+
+# Logs & runtime artifacts
+logs/
+*.jsonl
+
+# ML model weights, checkpoints, and private recorded datasets
+ml/outputs/
+ml/data/raw/
+ml/data/processed/
+
+# Node / Angular
+frontend/node_modules/
+frontend/dist/
+frontend/.angular/
+
+# OS
+.DS_Store
+Thumbs.db
+

@@ -1,0 +1,21 @@
+VoiceDesk — 3 Example Demo Commands
+====================================
+
+1. Windows Text & App Launch
+   "Open Notepad and type good morning"
+   Expected: Opens Notepad, focuses the text area, types "good morning", and marks the task completed.
+
+2. Windows Multi-Step Calculation
+   "Open Calculator and compute 12*7"
+   Expected: Opens Windows Calculator, enters 12 * 7 =, verifies 84 on screen, and reports the result.
+
+3. Window Management / Browser Launch
+   "Open Chrome"
+   (Or: "Minimize the Antigravity window")
+   Expected: Uses the Start menu / Run dialog or window controls to perform the requested action.
+
+Bonus Android Demo (when switched to Android in Settings with ADB connected):
+   "Open Settings and turn on Wi-Fi"
+
+Safety Check Demo (optional):
+   Click the red STOP button mid-task OR press Ctrl+Alt+Q to trigger the global kill switch.

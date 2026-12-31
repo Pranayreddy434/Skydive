@@ -1,0 +1,52 @@
+<main class="hud-canvas">
+  <router-outlet />
+</main>
+
+<!-- Subtle bottom-center ambient hint -->
+<div class="hud-hint muted">
+  VoiceDesk · Double-tap <kbd>Esc</kbd> or press <kbd>Ctrl+Alt+Q</kbd> to stop anytime
+</div>
+
+<!-- First-run Privacy Notice (sleek frosted glass) -->
+@if (!store.privacyAccepted()) {
+  <div class="modal-backdrop">
+    <div class="modal-panel">
+      <h2>Privacy &amp; Safety Notice</h2>
+      <p class="muted">
+        VoiceDesk captures screenshots and sends them <strong>only</strong> to the AI model provider
+        configured in your local <code>.env</code> file.
+      </p>
+      <ul class="notice-list">
+        <li>Close password managers, banking sites, and private chats before running tasks.</li>
+        <li>Sensitive actions (messages, deletes, payments, installs, password changes) ask for your approval first.</li>
+        <li>Double-tap <kbd>Esc</kbd>, press <kbd>Ctrl+Alt+Q</kbd>, or slam the mouse to a screen corner to stop instantly.</li>
+      </ul>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" (click)="store.acceptPrivacy()">
+          Start Listening
+        </button>
+      </div>
+    </div>
+  </div>
+}
+
+<!-- Sensitive Action Confirmation Dialog -->
+@if (store.pendingConfirmation(); as confirm) {
+  <div class="modal-backdrop">
+    <div class="modal-panel">
+      <div class="confirm-head">
+        <h2>Approval Required</h2>
+        <span class="badge waiting_confirmation">{{ confirm.category }}</span>
+      </div>
+      <p>{{ confirm.reason }}</p>
+      <div class="confirm-detail">
+        <div class="muted">Step {{ confirm.step }} · <code>{{ confirm.action }}</code></div>
+        <pre>{{ formatConfirmArgs(confirm.args) }}</pre>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" (click)="store.resolveConfirmation(false)">Deny</button>
+        <button type="button" class="btn btn-success" (click)="store.resolveConfirmation(true)">Approve</button>
+      </div>
+    </div>
+  </div>
+}
