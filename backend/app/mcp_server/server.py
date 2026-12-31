@@ -31,7 +31,13 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from app.config import Settings, get_settings
 from app.executors import AdbError, AndroidAdbExecutor, Executor, WindowsExecutor
-from app.safety import AuditLogger, LocalAuthMiddleware, SafetyPolicy, load_or_create_token
+from app.safety import (
+    AuditLogger,
+    LocalAuthMiddleware,
+    SafetyPolicy,
+    load_or_create_token,
+    mask_image_regions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,17 +239,53 @@ def create_mcp_server(
 
     @mcp.tool()
     def take_screenshot() -> Image:
-        """Capture the current screen and return a PNG image the model can inspect."""
+        """Capture the current screen and return a masked PNG image the model can inspect."""
+        snapshot = executor.capture_ui_snapshot()
+        active_window = snapshot.active_window or executor.get_active_window_title()
+        if settings.privacy_mask_passwords and not snapshot.password_scan_ok:
+            auditor.record(
+                source="mcp",
+                executor=executor.name,
+                action="take_screenshot",
+                params={"masked": False, "password_scan_ok": False},
+                active_window=active_window,
+                status="blocked",
+                error="Password scan failed; refusing to return unmasked screenshot.",
+            )
+            raise RuntimeError(
+                "Privacy mode fail-closed: password-field detection failed; "
+                "refusing to return an unmasked screenshot."
+            )
+
         shot = executor.screenshot()
+        out_bytes = shot.image_bytes
+        if settings.privacy_mask_passwords and snapshot.password_regions:
+            origin_x, origin_y = 0, 0
+            geo = getattr(executor, "geometry", None)
+            if isinstance(geo, tuple) and len(geo) == 4:
+                origin_x, origin_y = int(geo[0]), int(geo[1])
+            out_bytes = mask_image_regions(
+                shot.image_bytes,
+                snapshot.password_regions,
+                origin_x=origin_x,
+                origin_y=origin_y,
+                raw_width=shot.raw_width,
+                raw_height=shot.raw_height,
+            )
+
         auditor.record(
             source="mcp",
             executor=executor.name,
             action="take_screenshot",
-            params={"width": shot.width, "height": shot.height},
-            active_window=executor.get_active_window_title(),
+            params={
+                "width": shot.width,
+                "height": shot.height,
+                "passwords_masked": len(snapshot.password_regions),
+            },
+            active_window=active_window,
             status="ok",
         )
-        return Image(data=shot.image_bytes, format="png")
+        return Image(data=out_bytes, format="png")
 
     @mcp.tool()
     def get_screen_size() -> dict[str, Any]:

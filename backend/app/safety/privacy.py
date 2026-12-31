@@ -33,13 +33,14 @@ def is_local_only_app(active_window: str, local_only_apps: Iterable[str]) -> boo
 def detect_password_regions_uia_result(
     *,
     uia_module: object | None = None,
+    max_nodes: int = 500,
 ) -> tuple[list[tuple[int, int, int, int]], bool]:
     """Find password input rects in the foreground window using in-process `uiautomation`.
 
     Returns `(regions, scan_ok)`:
-    - `scan_ok=True, regions=[]` means the scan succeeded and no password fields exist.
-    - `scan_ok=False, regions=[]` means detection FAILED; callers MUST fail closed
-      (route to local model or refuse to send the unmasked screenshot to the cloud).
+    - `scan_ok=True, regions=[]` means the entire scan succeeded and no password fields exist.
+    - `scan_ok=False` means detection FAILED, hit the node limit, or could not read a control;
+      callers MUST fail closed (route to local model or refuse to send the unmasked screenshot).
     """
     if sys.platform != "win32" and uia_module is None:
         return [], False
@@ -51,34 +52,43 @@ def detect_password_regions_uia_result(
         init_ctx = getattr(auto, "UIAutomationInitializerInThread", None)
         if init_ctx is not None:
             with init_ctx():
-                return _scan_password_rects_in_process(auto), True
-        return _scan_password_rects_in_process(auto), True
+                return _scan_password_rects_in_process(auto, max_nodes=max_nodes)
+        return _scan_password_rects_in_process(auto, max_nodes=max_nodes)
     except Exception:
         logger.warning("In-process UIA password field detection failed (fail-closed)", exc_info=True)
         return [], False
 
 
-def _scan_password_rects_in_process(auto: object) -> list[tuple[int, int, int, int]]:
+def _scan_password_rects_in_process(
+    auto: object,
+    *,
+    max_nodes: int = 500,
+) -> tuple[list[tuple[int, int, int, int]], bool]:
     fg = auto.GetForegroundControl()  # type: ignore[attr-defined]
     if fg is None:
-        return []
+        return [], True
     regions: list[tuple[int, int, int, int]] = []
     stack = [fg]
     visited = 0
-    while stack and visited < 500:
+    while stack:
+        if visited >= max_nodes:
+            logger.warning("UIA password scan hit node limit (%d); failing closed.", max_nodes)
+            return regions, False
         ctrl = stack.pop()
         visited += 1
         try:
-            is_pw = bool(getattr(ctrl, "IsPassword", False))
+            is_pw = bool(ctrl.IsPassword)
             if is_pw:
                 rect = ctrl.BoundingRectangle
                 if rect and rect.right > rect.left + 2 and rect.bottom > rect.top + 2:
                     regions.append((int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)))
-            children = ctrl.GetChildren() or []
-            stack.extend(children)
+            children = ctrl.GetChildren()
+            if children:
+                stack.extend(children)
         except Exception:
-            continue
-    return regions
+            logger.warning("UIA password scan could not read a control; failing closed.", exc_info=True)
+            return regions, False
+    return regions, True
 
 
 def detect_password_regions_uia(timeout: float = 2.0) -> list[tuple[int, int, int, int]]:

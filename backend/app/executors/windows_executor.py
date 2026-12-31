@@ -148,12 +148,13 @@ def capture_windows_snapshot_uia(
     max_elements: int = 40,
     *,
     uia_module: Any | None = None,
+    max_nodes: int = 500,
 ) -> dict[str, Any]:
     """Read interactive elements, focused control, and password rects in ONE in-process UIA pass.
 
     Replaces slow PowerShell subprocess spawns (typically 10-30x faster per step).
-    Returns `password_scan_ok=False` on error so callers fail closed instead of
-    sending an unmasked screenshot to the cloud.
+    Returns `password_scan_ok=False` on error, node-limit hit, or unreadable control
+    so callers fail closed instead of sending an unmasked screenshot to the cloud.
     """
     t0 = time.monotonic()
     if sys.platform != "win32" and uia_module is None:
@@ -186,26 +187,31 @@ def capture_windows_snapshot_uia(
 
         elements: list[dict[str, Any]] = []
         password_regions: list[tuple[int, int, int, int]] = []
+        password_scan_ok = True
         if fg is not None:
             stack = [fg]
             visited = 0
-            while stack and visited < 500:
+            while stack:
+                if visited >= max_nodes:
+                    logger.warning("Windows UIA snapshot hit node limit (%d); failing closed.", max_nodes)
+                    password_scan_ok = False
+                    break
                 ctrl = stack.pop()
                 visited += 1
                 try:
-                    is_pw = bool(getattr(ctrl, "IsPassword", False))
-                    bounds = _rect_tuple(getattr(ctrl, "BoundingRectangle", None))
+                    is_pw = bool(ctrl.IsPassword)
+                    bounds = _rect_tuple(ctrl.BoundingRectangle)
                     if is_pw and bounds is not None:
                         password_regions.append(bounds)
-                    ct_name = str(getattr(ctrl, "ControlTypeName", "") or "")
+                    ct_name = str(ctrl.ControlTypeName or "")
                     short_type = _WANTED_UIA_TYPES.get(ct_name, "")
                     if (
                         len(elements) < max_elements
                         and short_type
                         and bounds is not None
-                        and bool(getattr(ctrl, "IsEnabled", True))
+                        and bool(ctrl.IsEnabled)
                     ):
-                        name = str(getattr(ctrl, "Name", "") or "").strip()
+                        name = str(ctrl.Name or "").strip()
                         if name or is_pw:
                             elements.append(
                                 {
@@ -215,15 +221,18 @@ def capture_windows_snapshot_uia(
                                     "is_password": is_pw,
                                 }
                             )
-                    children = ctrl.GetChildren() or []
-                    stack.extend(children)
+                    children = ctrl.GetChildren()
+                    if children:
+                        stack.extend(children)
                 except Exception:
-                    continue
+                    logger.warning("Windows UIA snapshot could not read a control; failing closed.", exc_info=True)
+                    password_scan_ok = False
+                    break
         return {
             "elements": elements,
             "focused_control": focused_info,
             "password_regions": password_regions,
-            "password_scan_ok": True,
+            "password_scan_ok": password_scan_ok,
             "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 

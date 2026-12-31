@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
+import threading
 import uuid
+import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -262,6 +265,16 @@ def _default_provider_factory(
         local_device=settings.local_device,
         local_max_new_tokens=settings.local_max_new_tokens,
     )
+
+
+def resolve_frontend_dist_dir() -> Path:
+    """Resolve the compiled Angular frontend directory both in dev and inside PyInstaller."""
+    if getattr(sys, "frozen", False):
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        frozen_dir = meipass / "frontend" / "dist" / "frontend" / "browser"
+        if frozen_dir.exists():
+            return frozen_dir
+    return Path(__file__).resolve().parents[2] / "frontend" / "dist" / "frontend" / "browser"
 
 
 def create_app(
@@ -880,8 +893,8 @@ def create_app(
         finally:
             await ws_manager.disconnect(ws)
 
-    # Serve the compiled production Angular frontend directly if built (22x smaller & much faster!)
-    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist" / "frontend" / "browser"
+    # Serve the compiled production Angular frontend directly if built (works inside PyInstaller too)
+    dist_dir = resolve_frontend_dist_dir()
     if dist_dir.exists() and (dist_dir / "index.html").exists():
         reserved_prefixes = ("health", "settings", "spend", "tasks", "routines", "android", "transcribe", "ws", "docs", "openapi.json", "redoc", "api/")
 
@@ -909,3 +922,21 @@ def create_app(
 
 
 app = create_app()
+
+
+def main() -> None:
+    """Start the VoiceDesk backend and open the UI in the default browser."""
+    import os
+    import uvicorn
+
+    cfg = get_settings()
+    url = f"http://localhost:{cfg.port}"
+    if os.environ.get("VOICEDESK_NO_BROWSER", "").strip().lower() not in {"1", "true", "yes"}:
+        timer = threading.Timer(1.2, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
+    uvicorn.run(app, host=cfg.host, port=cfg.port)
+
+
+if __name__ == "__main__":
+    main()

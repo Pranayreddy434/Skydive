@@ -169,7 +169,7 @@ _DANGEROUS_KEY_COMBOS = {
 }
 
 _DELETE_KEYS = {"delete", "del"}
-_SEND_KEY_COMBOS = {"enter", "return", "ctrl+enter", "ctrl+return", "alt+s"}
+_SEND_KEY_COMBOS = {"enter", "return", "space", "ctrl+enter", "ctrl+return", "alt+s"}
 
 # Read-only actions that never mutate system state
 READ_ONLY_ACTIONS = {"screenshot", "take_screenshot", "get_screen_size", "wait"}
@@ -280,7 +280,8 @@ class SafetyPolicy:
         # action (including Enter and Space, even if the target control is unreadable).
         if self._is_shopping_window(active_window) and action_lower in _PAYMENT_STATE_CHANGE_ACTIONS:
             if action_lower == "press_key":
-                combo = str(params.get("key_or_combo", "")).strip().lower()
+                raw_k = str(params.get("key_or_combo", ""))
+                combo = "space" if raw_k == " " else raw_k.strip().lower()
                 if combo in _PAYMENT_COMMIT_KEYS or not control_identified:
                     return self._confirm_or_allow(
                         "payment_purchase",
@@ -296,7 +297,8 @@ class SafetyPolicy:
 
         # 3. Check key combos & context-sensitive single keys
         if action_lower == "press_key":
-            combo = str(params.get("key_or_combo", "")).strip().lower().replace(" ", "")
+            raw_combo = str(params.get("key_or_combo", ""))
+            combo = "space" if raw_combo == " " else raw_combo.strip().lower().replace(" ", "")
             if combo in _DANGEROUS_KEY_COMBOS:
                 cat, msg = _DANGEROUS_KEY_COMBOS[combo]
                 return self._confirm_or_allow(cat, msg, confirmed)
